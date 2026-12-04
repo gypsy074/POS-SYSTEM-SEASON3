@@ -4,6 +4,7 @@
    ========================================================================== */
 
 let latestAudit = [];
+let auditPage = 1;
 
 async function loadAuditData() {
     try {
@@ -36,10 +37,14 @@ function renderAuditTable() {
                     No audit entries found for the selected range.
                 </td>
             </tr>`;
+        renderAdminPagination("auditPagination", 1, 1, () => {});
         return;
     }
 
-    tbody.innerHTML = latestAudit.map(entry => `
+    const totalPages = Math.max(1, Math.ceil(latestAudit.length / ADMIN_PAGE_SIZE));
+    auditPage = Math.min(auditPage, totalPages);
+    const visibleLogs = latestAudit.slice((auditPage - 1) * ADMIN_PAGE_SIZE, auditPage * ADMIN_PAGE_SIZE);
+    tbody.innerHTML = visibleLogs.map(entry => `
         <tr>
             <td>${new Date(entry.date).toLocaleString()}</td>
             <td><span class="audit-action-badge">${escapeHtml(entry.action || "—")}</span></td>
@@ -47,6 +52,10 @@ function renderAuditTable() {
             <td>${escapeHtml(entry.detail || "—")}</td>
         </tr>
     `).join("");
+    renderAdminPagination("auditPagination", auditPage, totalPages, page => {
+        auditPage = page;
+        renderAuditTable();
+    });
 }
 
 const AUDIT_EXPORT_PAGE_SIZE = 1000;
@@ -186,7 +195,7 @@ function setupAuditFilters() {
     const to = document.getElementById("auditTo");
     const exportBtn = document.getElementById("exportAuditCsvBtn");
 
-    if (from) from.addEventListener("change", loadAuditData);
-    if (to) to.addEventListener("change", loadAuditData);
+    if (from) from.addEventListener("change", () => { auditPage = 1; loadAuditData(); });
+    if (to) to.addEventListener("change", () => { auditPage = 1; loadAuditData(); });
     if (exportBtn) exportBtn.addEventListener("click", exportAuditExcel);
 }

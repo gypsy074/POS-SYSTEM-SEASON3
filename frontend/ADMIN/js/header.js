@@ -153,7 +153,7 @@ const HEADER_VIEW_TITLES = {
     "sales-view":      { icon: "fa-chart-line", title: "Sales Analytics" },
     "users-view":      { icon: "fa-user-plus", title: "Add Users" },
     "menu-view":       { icon: "fa-utensils", title: "Add Menu" },
-    "inventory-view":  { icon: "fa-boxes-stacked", title: "Inventory" },
+    "inventory-view":   { icon: "fa-boxes-stacked", title: "Inventory" },
     "waste-view":      { icon: "fa-recycle", title: "Waste Food" },
     "audit-view":      { icon: "fa-scroll", title: "Audit Log" },
     "settings-view":   { icon: "fa-gear", title: "Settings" }

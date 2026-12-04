@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS">
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png">
     <link rel="stylesheet" href="/js/pwa.css?v=5">
-    <link rel="stylesheet" href="admin.css?v=40">
+    <link rel="stylesheet" href="admin.css?v=41">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
 </head>
@@ -160,6 +160,7 @@
                                         <th>Total</th>
                                         <th>Payment</th>
                                         <th>Order Type</th>
+                                        <th>Actions</th>
                                     </tr>
                                     <tr class="transaction-filter-row">
                                         <th><input type="search" data-tx-filter="customer" placeholder="Filter customer" aria-label="Filter customer"></th>
@@ -170,6 +171,7 @@
                                         <th><input type="search" data-tx-filter="total" placeholder="Filter total" aria-label="Filter total"></th>
                                         <th><input type="search" data-tx-filter="paymentMethod" placeholder="Filter payment" aria-label="Filter payment method"></th>
                                         <th><input type="search" data-tx-filter="mode" placeholder="Filter type" aria-label="Filter order type"></th>
+                                        <th></th>
                                     </tr>
                                 </thead>
                                 <tbody id="transactionBody"></tbody>
@@ -315,6 +317,7 @@
                                     <tbody id="userTableBody"></tbody>
                                 </table>
                             </div>
+                            <div class="transaction-pagination" id="userPagination" aria-label="User pages"></div>
                         </section>
                     </div>
                 </div>
@@ -348,6 +351,7 @@
                             <tbody id="menuItemsTableBody"></tbody>
                         </table>
                     </div>
+                    <div class="transaction-pagination" id="menuPagination" aria-label="Menu item pages"></div>
                 </section>
 
                 <section class="transactions-section" style="margin-bottom: 25px;">
@@ -511,6 +515,7 @@
                                 <tbody id="inventoryTableBody"></tbody>
                             </table>
                         </div>
+                        <div class="transaction-pagination" id="inventoryPagination" aria-label="Inventory pages"></div>
                     </section>
 
                     <!-- Inventory Supply Item Pop-up Modal -->
@@ -629,8 +634,7 @@
                             <i class="fas fa-clipboard-list"></i> Discarded Items
                             <span class="waste-total" id="wasteTotalCost">Total Waste: ₱0.00</span>
                             <div class="waste-filter-group" style="display: flex; gap: 10px; align-items: center; margin-left: auto;">
-                                <input type="date" id="wasteFrom" class="audit-date-filter" title="From date">
-                                <input type="date" id="wasteTo" class="audit-date-filter" title="To date">
+                                <input type="date" id="wasteDate" class="audit-date-filter" title="Filter by date">
                             </div>
                         </div>
                         <div class="waste-top-items" id="wasteTopItems"></div>
@@ -651,6 +655,7 @@
                                 <tbody id="wasteTableBody"></tbody>
                             </table>
                         </div>
+                        <div class="transaction-pagination" id="wastePagination" aria-label="Waste item pages"></div>
                     </section>
                 </div>
             </div>
@@ -683,6 +688,7 @@
                                 <tbody id="auditTableBody"></tbody>
                             </table>
                         </div>
+                        <div class="transaction-pagination" id="auditPagination" aria-label="Audit log pages"></div>
                     </section>
                 </div>
             </div>
@@ -737,11 +743,22 @@
                 </div>
             </div>
 
+            <dialog class="transaction-receipt-dialog" id="transactionReceiptPreview">
+                <div class="transaction-receipt-dialog-head">
+                    <h2><i class="fas fa-receipt"></i> Receipt preview</h2>
+                    <button type="button" id="closeTransactionReceiptPreview" aria-label="Close">&times;</button>
+                </div>
+                <iframe id="transactionReceiptFrame" title="Transaction receipt preview"></iframe>
+                <div class="transaction-receipt-dialog-actions">
+                    <button type="button" class="btn-main" id="printPreviewTransaction"><i class="fas fa-print"></i> Print receipt</button>
+                    <button type="button" class="btn-main" id="closeTransactionReceiptPreviewFooter">Close</button>
+                </div>
+            </dialog>
 </main>
     </div>
 
     <!-- Utilities -->
-    <script src="js/api.js?v=1"></script>
+    <script src="js/api.js?v=2"></script>
     <script src="js/toast.js"></script>
     <script src="js/confirm.js"></script>
     <script src="../js/passwordToggle.js?v=12"></script>
@@ -749,21 +766,21 @@
     <script src="js/imageCompressor.js"></script>
 
     <!-- Reusable Components -->
-    <script src="js/sidebar.js?v=28"></script>
-    <script src="js/header.js?v=40"></script>
+    <script src="js/sidebar.js?v=29"></script>
+    <script src="js/header.js?v=41"></script>
 
     <!-- Feature Modules -->
-    <script src="js/dashboard.js?v=46"></script>
+    <script src="js/dashboard.js?v=49"></script>
     <script src="js/insights.js?v=42"></script>
-<script src="js/menu.js?v=43"></script>
-    <script src="js/users.js?v=41"></script>
-    <script src="js/inventory.js?v=44"></script>
+    <script src="js/menu.js?v=44"></script>
+    <script src="js/users.js?v=42"></script>
+    <script src="js/inventory.js?v=45"></script>
     <script src="js/restock.js?v=3"></script>
-    <script src="js/audit.js?v=43"></script>
+    <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=1"></script>
     <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <!-- Main Entry Point (runs last) -->
-    <script src="admin.js?v=44"></script>
+    <script src="admin.js?v=45"></script>
 
     <!-- Shared account/session panel -->
     <script src="js/account.js?v=40"></script>

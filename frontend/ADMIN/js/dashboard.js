@@ -11,10 +11,64 @@ let latestUsers = [];
 let latestLogins = [];
 let latestLogouts = [];
 let transactionPage = 1;
-const TRANSACTIONS_PER_PAGE = 25;
+const ADMIN_PAGE_SIZE = 10;
 const activeSalesFilters = { day: [], week: [], month: [] };
 let salesFilterOptionsBuilt = false;
 let salesFilterMode = "day";
+
+function getNotificationProductStock(product) {
+    const supplies = (allInventory || []).filter(item => {
+        const ids = Array.isArray(item.menuProductIds) ? item.menuProductIds.map(String) : [];
+        if (item.menuProductId) ids.push(String(item.menuProductId));
+        return ids.includes(String(product._id));
+    }).map(item => ({ item, unitsPerProduct: Number(item.unitsPerSale) || 1 }));
+
+    if (!supplies.length) {
+        return product.stock === undefined || product.stock === null
+            ? 999
+            : Math.max(0, Number(product.stock) || 0);
+    }
+
+    const servings = supplies.map(({ item, unitsPerProduct }) => item
+        ? Math.floor(Math.max(0, Number(item.stock) || 0) / Math.max(0.001, unitsPerProduct || 1))
+        : 0
+    );
+    return Math.max(0, Math.min(...servings));
+}
+
+function isNotificationProductSoldOut(product, stock = getNotificationProductStock(product)) {
+    return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
+}
+
+function getLowStockNotificationProducts() {
+    return (allProducts || []).filter(product => {
+        const stock = getNotificationProductStock(product);
+        return isNotificationProductSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+    });
+}
+
+function renderAdminPagination(containerId, currentPage, totalPages, onPageChange) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    if (totalPages <= 1) {
+        container.innerHTML = "";
+        return;
+    }
+
+    const buttons = [];
+    for (let page = 1; page <= totalPages; page += 1) {
+        buttons.push(`<button type="button" class="${page === currentPage ? "active" : ""}" data-page="${page}" aria-label="Go to page ${page}">${page}</button>`);
+    }
+    container.innerHTML = `
+        <span class="pagination-page-label">Page ${currentPage} of ${totalPages}</span>
+        <button type="button" data-page="${currentPage - 1}" ${currentPage === 1 ? "disabled" : ""} aria-label="Previous page"><i class="fas fa-chevron-left"></i></button>
+        ${buttons.join("")}
+        <button type="button" data-page="${currentPage + 1}" ${currentPage === totalPages ? "disabled" : ""} aria-label="Next page"><i class="fas fa-chevron-right"></i></button>
+    `;
+    container.querySelectorAll("button:not([disabled])").forEach(button => {
+        button.addEventListener("click", () => onPageChange(Number(button.dataset.page)));
+    });
+}
 
 // Orders payload cache — view switches reuse it for 30s; the manual refresh
 // button passes force=true to bypass. Rendering always runs, so the row/card
@@ -97,6 +151,38 @@ async function loadLiveDashboardData(force) {
     }
 }
 
+async function refreshNotificationSources() {
+    try {
+        const [ordersResponse, productsResponse, inventoryResponse, wasteResponse] = await Promise.all([
+            apiFetch("/api/orders?days=90&limit=5000"),
+            apiFetch("/api/products"),
+            apiFetch("/api/inventory"),
+            apiFetch("/api/waste")
+        ]);
+        if (!ordersResponse.ok || !productsResponse.ok || !inventoryResponse.ok || !wasteResponse.ok) {
+            throw new Error("Could not refresh all notification data.");
+        }
+
+        const [orders, products, inventory, waste] = await Promise.all([
+            ordersResponse.json(),
+            productsResponse.json(),
+            inventoryResponse.json(),
+            wasteResponse.json()
+        ]);
+        latestOrders = Array.isArray(orders) ? orders : [];
+        allProducts = Array.isArray(products) ? products : [];
+        allInventory = Array.isArray(inventory) ? inventory : [];
+        latestWaste = Array.isArray(waste) ? waste : [];
+        dashboardOrdersCache = latestOrders;
+        dashboardOrdersAt = Date.now();
+        await loadActivityFeed();
+        renderUpdates();
+        renderNotifications();
+    } catch (err) {
+        console.error("❌ Live notification refresh failed:", err);
+    }
+}
+
 // Best-effort activity feed — who's logged in / active. Never breaks the dashboard.
 async function loadActivityFeed() {
     try {
@@ -168,16 +254,16 @@ function buildUpdates() {
 
     const businessUpdates = [];
 
-    (allProducts || [])
-        .filter(product => Number(product.stock ?? 0) <= Number(product.lowStockThreshold ?? 10))
-        .slice(0, 3)
+    getLowStockNotificationProducts()
         .forEach(product => {
+            const stock = getNotificationProductStock(product);
+            const soldOut = isNotificationProductSoldOut(product, stock);
             businessUpdates.push({
                 icon: "fa-box-open",
                 flagged: true,
                 compact: true,
-                title: `${product.status === "Out of Stock" ? "OUT OF STOCK" : "Low stock"} — ${product.name}`,
-                sub: `${Number(product.stock ?? 0)} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+                title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
+                sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
             });
         });
 
@@ -360,16 +446,16 @@ function buildNotificationItems() {
         });
     });
 
-    (allProducts || [])
-        .filter(product => Number(product.stock ?? 0) <= Number(product.lowStockThreshold ?? 10))
-        .slice(0, 3)
+    getLowStockNotificationProducts()
         .forEach(product => {
+            const stock = getNotificationProductStock(product);
+            const soldOut = isNotificationProductSoldOut(product, stock);
             items.push({
                 icon: "fa-box-open",
                 flagged: true,
                 nav: "menu-view",
-                title: `${product.status === "Out of Stock" ? "OUT OF STOCK" : "Low stock"} — ${product.name}`,
-                sub: `${Number(product.stock ?? 0)} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+                title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
+                sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
             });
         });
 
@@ -426,9 +512,7 @@ function renderNotifications() {
     const badge = document.getElementById("notificationBadge");
     if (badge) {
         const ai = window.__aiInsightsData || {};
-        const lowStockCount = (allProducts || []).filter(product =>
-            Number(product.stock ?? 0) <= Number(product.lowStockThreshold ?? 10)
-        ).length;
+        const lowStockCount = getLowStockNotificationProducts().length;
         const aiCount = (ai.restock || []).length
             + ((ai.wasteInsights && ai.wasteInsights.items) || []).length
             + (ai.anomalies || []).length;
@@ -747,24 +831,23 @@ async function exportSalesExcel() {
 // ── Waste Food Panel (view + remove) ───────────────────────────────────────
 
 function setupWasteFilters() {
-    const fromEl = document.getElementById("wasteFrom");
-    const toEl = document.getElementById("wasteTo");
-    if (fromEl) fromEl.addEventListener("change", renderWasteTable);
-    if (toEl) toEl.addEventListener("change", renderWasteTable);
+    const dateEl = document.getElementById("wasteDate");
+    if (dateEl) dateEl.addEventListener("change", () => {
+        wastePage = 1;
+        renderWasteTable();
+    });
 }
 
-// The visible waste set, bounded by the from/to date filters.
+let wastePage = 1;
+
 function filteredWaste() {
     const waste = latestWaste || [];
-    const fromEl = document.getElementById("wasteFrom");
-    const toEl = document.getElementById("wasteTo");
-    const from = fromEl && fromEl.value ? new Date(fromEl.value + "T00:00:00") : null;
-    const to = toEl && toEl.value ? new Date(toEl.value + "T23:59:59") : null;
+    const dateEl = document.getElementById("wasteDate");
+    const selectedDate = dateEl && dateEl.value ? dateEl.value : "";
     return waste.filter(entry => {
         const d = new Date(entry.date);
-        if (from && d < from) return false;
-        if (to && d > to) return false;
-        return true;
+        const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        return !selectedDate || stamp === selectedDate;
     });
 }
 
@@ -838,10 +921,14 @@ function renderWasteTable() {
                     No food waste logged${latestWaste && latestWaste.length ? " in this date range" : ""}. Everything looks great!
                 </td>
             </tr>`;
+        renderAdminPagination("wastePagination", 1, 1, () => {});
         return;
     }
 
-    tbody.innerHTML = waste.map(entry => `
+    const totalPages = Math.max(1, Math.ceil(waste.length / ADMIN_PAGE_SIZE));
+    wastePage = Math.min(wastePage, totalPages);
+    const visibleWaste = waste.slice((wastePage - 1) * ADMIN_PAGE_SIZE, wastePage * ADMIN_PAGE_SIZE);
+    tbody.innerHTML = visibleWaste.map(entry => `
         <tr data-waste-id="${entry._id}">
             <td>${escapeHtml(entry.productName)}</td>
             <td>${escapeHtml(entry.cashier || "—")}</td>
@@ -871,6 +958,10 @@ function renderWasteTable() {
             if (!confirmed) return;
             await removeWasteEntry(entryId, button);
         });
+    });
+    renderAdminPagination("wastePagination", wastePage, totalPages, page => {
+        wastePage = page;
+        renderWasteTable();
     });
 }
 
@@ -935,10 +1026,10 @@ function renderTransactionTable(orders) {
         return matchesSearch && matchesColumns;
     });
 
-    const totalPages = Math.max(1, Math.ceil(filtered.length / TRANSACTIONS_PER_PAGE));
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ADMIN_PAGE_SIZE));
     transactionPage = Math.min(transactionPage, totalPages);
-    const start = (transactionPage - 1) * TRANSACTIONS_PER_PAGE;
-    const visible = filtered.slice(start, start + TRANSACTIONS_PER_PAGE);
+    const start = (transactionPage - 1) * ADMIN_PAGE_SIZE;
+    const visible = filtered.slice(start, start + ADMIN_PAGE_SIZE);
     const countEl = document.getElementById("transactionCount");
     if (countEl) {
         countEl.textContent = search
@@ -947,7 +1038,7 @@ function renderTransactionTable(orders) {
     }
 
     if (!visible.length) {
-        tbody.innerHTML = `<tr><td colspan="8" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
+        tbody.innerHTML = `<tr><td colspan="9" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
                 ? "No transactions match the current filters."
                 : "No transactions yet."
             }</td></tr>`;
@@ -959,7 +1050,7 @@ function renderTransactionTable(orders) {
         const isVoided = order.status === "Voided";
         const isRefunded = order.status === "Refunded";
         return `
-        <tr class="${isVoided || isRefunded ? "voided-row" : ""}">
+        <tr class="${isVoided || isRefunded ? "voided-row" : ""}" data-order-id="${escapeHtml(order._id)}">
             <td>${escapeHtml(order.customer)}</td>
             <td>${escapeHtml(order.cashier || "—")}</td>
             <td>${new Date(order.date).toLocaleString()}</td>
@@ -968,6 +1059,10 @@ function renderTransactionTable(orders) {
             <td>₱${Number(order.total || 0).toFixed(2)}</td>
             <td>${escapeHtml(order.paymentMethod || "Cash")}</td>
             <td>${escapeHtml(order.mode || "Dine In")}</td>
+            <td class="tx-action-cell">
+                <button type="button" class="tx-action-btn" data-tx-action="print" aria-label="Print transaction ${escapeHtml(order.receiptId)}"><i class="fas fa-print"></i> Print</button>
+                <button type="button" class="tx-action-btn" data-tx-action="view" aria-label="Preview receipt ${escapeHtml(order.receiptId)}"><i class="fas fa-eye"></i> View</button>
+            </td>
         </tr>
     `;
     }).join("");
@@ -989,6 +1084,19 @@ const transactionFilters = {
 
 function setupTransactionSearch() {
     const input = document.getElementById("transactionSearch");
+    setupReceiptPreviewDialog();
+    const tbody = document.getElementById("transactionBody");
+    if (tbody) {
+        tbody.addEventListener("click", event => {
+            const button = event.target.closest("[data-tx-action]");
+            if (!button) return;
+            const row = button.closest("tr[data-order-id]");
+            const order = (latestOrders || []).find(item => String(item._id) === row?.dataset.orderId);
+            if (!order) return;
+            if (button.dataset.txAction === "print") printTransaction(order);
+            if (button.dataset.txAction === "view") showTransactionPreview(order);
+        });
+    }
     if (!input) return;
     input.addEventListener("input", () => {
         transactionSearch = input.value;
@@ -1008,27 +1116,248 @@ function setupTransactionSearch() {
 }
 
 function renderTransactionPagination(totalPages) {
-    const pagination = document.getElementById("transactionPagination");
-    if (!pagination) return;
-    if (totalPages <= 1) {
-        pagination.innerHTML = "";
+    renderAdminPagination("transactionPagination", transactionPage, totalPages, page => {
+        transactionPage = page;
+        renderTransactionTable(latestOrders || []);
+    });
+}
+
+let previewingTransaction = null;
+
+function setupReceiptPreviewDialog() {
+    const dialog = document.getElementById("transactionReceiptPreview");
+    const closeButtons = [
+        document.getElementById("closeTransactionReceiptPreview"),
+        document.getElementById("closeTransactionReceiptPreviewFooter")
+    ];
+    const printButton = document.getElementById("printPreviewTransaction");
+    closeButtons.forEach(button => {
+        if (button && dialog) button.addEventListener("click", () => dialog.close());
+    });
+    if (printButton) printButton.addEventListener("click", () => {
+        if (previewingTransaction) printTransaction(previewingTransaction);
+    });
+    if (dialog) dialog.addEventListener("click", event => {
+        if (event.target === dialog) dialog.close();
+    });
+}
+
+function showTransactionPreview(order) {
+    const dialog = document.getElementById("transactionReceiptPreview");
+    const frame = document.getElementById("transactionReceiptFrame");
+    if (!dialog || !frame) return;
+    previewingTransaction = order;
+    frame.srcdoc = buildTransactionReceiptDocument(order);
+    dialog.showModal();
+}
+
+function printTransaction(order) {
+    if (!order) return;
+    const settings = getAdminPrintSettings();
+    if (settings.mode === "bridge") {
+        sendAdminReceiptToThermalBridge(order, settings);
         return;
     }
-    const buttons = [];
-    for (let page = 1; page <= totalPages; page += 1) {
-        buttons.push(`<button type="button" class="${page === transactionPage ? "active" : ""}" data-page="${page}" aria-label="Go to page ${page}">${page}</button>`);
+
+    const printWindow = window.open("", "_blank", "width=440,height=720");
+    if (!printWindow) {
+        showToast("Allow pop-ups to print this transaction.", "warning");
+        return;
     }
-    pagination.innerHTML = `
-        <button type="button" data-page="${transactionPage - 1}" ${transactionPage === 1 ? "disabled" : ""} aria-label="Previous page"><i class="fas fa-chevron-left"></i></button>
-        ${buttons.join("")}
-        <button type="button" data-page="${transactionPage + 1}" ${transactionPage === totalPages ? "disabled" : ""} aria-label="Next page"><i class="fas fa-chevron-right"></i></button>
-    `;
-    pagination.querySelectorAll("button:not([disabled])").forEach(button => {
-        button.addEventListener("click", () => {
-            transactionPage = Number(button.dataset.page);
-            renderTransactionTable(latestOrders || []);
-        });
+
+    const stylesheetUrl = new URL("../CASHIER/pos.css", window.location.href).href;
+    const logoUrl = new URL("../assets/logo.png", window.location.href).href;
+    const items = sortAdminReceiptItems(order.items || []).map(item => `
+        <div class="print-line"><span>${escapeHtml(item.name)} × ${Number(item.quantity || 0)}</span>
+        <span>₱${(Number(item.price || 0) * Number(item.quantity || 0)).toFixed(2)}</span></div>
+    `).join("");
+    const receiptMarkup = `
+        <div class="print-receipt${settings.width === "58" ? " thermal-58" : ""}">
+            <div class="print-head">
+                <img src="${logoUrl}" alt="logo">
+                <strong class="print-shop">Season 3 Kitchen &amp; Cafe</strong>
+                <span class="print-contact">740 Vitales St., Pasay City,</span>
+                <span class="print-contact">Philippines, 1300</span>
+                <span class="print-contact">Phone: 09563174336</span>
+                <span class="print-contact">Facebook: Season 3 Kitchen &amp; Cafe</span>
+                <span>${new Date(order.date || Date.now()).toLocaleString()}</span>
+            </div>
+            <div class="print-meta">
+                <div><span>Receipt</span><strong>${escapeHtml(order.receiptId || "")}</strong></div>
+                <div><span>Cashier</span><strong>${escapeHtml(order.cashier || "")}</strong></div>
+                <div><span>Customer</span><strong>${escapeHtml(order.customer || "Walk-in Customer")}</strong></div>
+                <div><span>Mode</span><strong>${escapeHtml(order.mode || "Dine In")}</strong></div>
+                <div><span>Payment</span><strong>${escapeHtml(order.paymentMethod || "Cash")}</strong></div>
+                ${order.paymentMethod === "G-Cash" && order.referenceNo ? `<div><span>Reference</span><strong>${escapeHtml(order.referenceNo)}</strong></div>` : ""}
+            </div>
+            <div class="print-items">${items}</div>
+            <div class="print-total">
+                ${order.discountType ? `
+                <div><span>Subtotal</span><strong>₱${Number(order.subtotal || order.total || 0).toFixed(2)}</strong></div>
+                <div><span>Senior Discount (20%)</span><strong>−₱${Number(order.discountAmount || 0).toFixed(2)}</strong></div>` : ""}
+                <div><span>Total</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
+                ${String(order.paymentMethod || "").toLowerCase().includes("cash") ? `
+                <div><span>Tendered</span><strong>₱${Number(order.tendered ?? 0).toFixed(2)}</strong></div>
+                <div><span>Change</span><strong>₱${Number(order.change ?? 0).toFixed(2)}</strong></div>` : ""}
+            </div>
+            ${order.discountType ? `
+            <div class="print-senior">
+                <div>SC/PWD ID: ${escapeHtml(order.discountId || "")}</div>
+                <div>Name: ${escapeHtml(order.discountName || "")}</div>
+                <div class="print-signature-line">Signature over printed name</div>
+            </div>` : ""}
+            <div class="print-foot">Thank you for your order!<br>Please come again.</div>
+        </div>
+        ${settings.kot === false ? "" : buildAdminKotHtml(order, settings)}`;
+    const markup = `<!doctype html><html><head><meta charset="utf-8">
+        <title>Receipt ${escapeHtml(order.receiptId || "")}</title>
+        <link rel="stylesheet" href="${stylesheetUrl}">
+        <style>@page{size:${settings.width === "58" ? "58mm" : "80mm"} auto;margin:0.5mm}</style>
+        </head><body><div id="printReceiptHost">${receiptMarkup}</div>
+        <script>window.addEventListener("load",()=>window.print(),{once:true});window.addEventListener("afterprint",()=>window.close(),{once:true});</script>
+        </body></html>`;
+    printWindow.document.open();
+    printWindow.document.write(markup);
+    printWindow.document.close();
+}
+
+function buildTransactionReceiptDocument(order) {
+    const items = (order.items || []).map(item => `
+        <tr>
+            <td>${escapeHtml(item.name)}</td>
+            <td>${Number(item.quantity || 0)}</td>
+            <td>₱${Number(item.price || 0).toFixed(2)}</td>
+            <td>₱${(Number(item.quantity || 0) * Number(item.price || 0)).toFixed(2)}</td>
+        </tr>`).join("");
+    return `<!doctype html><html><head><meta charset="utf-8"><title>Receipt ${escapeHtml(order.receiptId || "")}</title>
+        <style>
+            body{font:14px Arial,sans-serif;max-width:380px;margin:24px auto;color:#222}
+            h1,p{text-align:center;margin:5px 0}h1{font-size:20px}
+            table{width:100%;border-collapse:collapse;margin:18px 0}
+            th,td{text-align:left;padding:6px 3px;border-bottom:1px solid #ddd}
+            th{font-size:12px}.total{font-weight:bold;font-size:17px}
+            .meta{margin-top:16px;line-height:1.55}.right{text-align:right}
+        </style></head><body>
+        <h1>Season 3 POS</h1><p>Transaction Receipt</p>
+        <div class="meta">Receipt: ${escapeHtml(order.receiptId || "")}<br>
+        Date: ${escapeHtml(new Date(order.date || Date.now()).toLocaleString())}<br>
+        Customer: ${escapeHtml(order.customer || "Walk-in Customer")}<br>
+        Cashier: ${escapeHtml(order.cashier || "—")}<br>
+        Status: ${escapeHtml(order.status || "Completed")}</div>
+        <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${items}</tbody></table>
+        <p class="right total">Total: ₱${Number(order.total || 0).toFixed(2)}</p>
+        <p>Payment: ${escapeHtml(order.paymentMethod || "Cash")} · ${escapeHtml(order.mode || "Dine In")}</p>
+        </body></html>`;
+}
+
+function getAdminPrintSettings() {
+    const defaults = { mode: "dialog", width: "58", url: "http://127.0.0.1:8080", kot: true };
+    try {
+        return { ...defaults, ...JSON.parse(localStorage.getItem("posPrintSettings") || "{}") };
+    } catch (err) {
+        console.error("Could not read receipt printer settings:", err);
+        return defaults;
+    }
+}
+
+function buildAdminKotHtml(order, settings) {
+    const barista = [];
+    const kitchen = [];
+    (order.items || []).forEach(item => {
+        const station = String(item.preparationStation || item.station || item.productStation || "").trim();
+        const category = String(item.preparationStation || item.station || item.productStation || item.category || item.productCategory || item.name || "").trim().toLowerCase();
+        const resolvedStation = ["Barista", "Kitchen", "Counter"].includes(station)
+            ? station
+            : /coffee|frappe|tea|drink|beverage|juice|milk/.test(category) ? "Barista" : "Kitchen";
+        (resolvedStation === "Barista" ? barista : kitchen).push(item);
     });
+    const renderItems = entries => entries.map(item => `
+        <div class="print-line kot-line"><span>${escapeHtml(item.name)}</span><strong>× ${Number(item.quantity || 0)}</strong></div>
+    `).join("");
+    return `
+        <div class="print-cut-line">------ CUT HERE ------</div>
+        <div class="print-receipt print-kot${settings.width === "58" ? " thermal-58" : ""}">
+            <div class="kot-title">*** KITCHEN ORDER ***</div>
+            <div class="print-meta">
+                <div><span>Receipt</span><strong>${escapeHtml(order.receiptId || "")}</strong></div>
+                <div><span>${escapeHtml(order.mode || "Dine In")}</span><strong>${escapeHtml(order.tableNo || "")}</strong></div>
+                <div><span>Customer</span><strong>${escapeHtml(order.customer || "Walk-in Customer")}</strong></div>
+                <div><span>Time</span><strong>${new Date(order.date || Date.now()).toLocaleTimeString()}</strong></div>
+            </div>
+            <div class="print-items kot-items">${renderItems(kitchen.length ? kitchen : order.items || []) || '<div class="print-line kot-line"><span>—</span><strong>× 0</strong></div>'}</div>
+            ${barista.length ? `<div class="kot-title" style="margin-top:10px">*** BARISTA ORDER ***</div><div class="print-items kot-items">${renderItems(barista)}</div>` : ""}
+            <div class="print-foot kot-foot">Make it fresh!</div>
+        </div>`;
+}
+
+function sortAdminReceiptItems(items = []) {
+    const grouped = new Map();
+    const order = [];
+    items.forEach(item => {
+        const key = String(item && (item.category || item.productCategory || "")).trim().toLowerCase() || "uncategorized";
+        if (!grouped.has(key)) {
+            grouped.set(key, []);
+            order.push(key);
+        }
+        grouped.get(key).push(item);
+    });
+    return order.flatMap(key => grouped.get(key));
+}
+
+async function sendAdminReceiptToThermalBridge(order, settings) {
+    const url = String(settings.url || "").trim();
+    if (!/^https?:\/\/.+/i.test(url)) {
+        showToast("Set a valid receipt printer address in cashier printer settings.", "error");
+        return;
+    }
+    const line = "--------------------------------";
+    const items = sortAdminReceiptItems(order.items || []).map(item => {
+        const name = String(item.name || "");
+        const quantity = Number(item.quantity || 0);
+        const amount = (Number(item.price || 0) * quantity).toFixed(2);
+        const left = name.length > 22 ? name.slice(0, 21) + "." : name;
+        const right = quantity + "x  P" + amount;
+        return left + " ".repeat(Math.max(2, 30 - left.length - right.length)) + right;
+    });
+    const total = ["" ,line];
+    if (order.discountType) {
+        total.push("SUBTOTAL               P" + Number(order.subtotal || order.total || 0).toFixed(2));
+        total.push("SENIOR DISC(20%)      -P" + Number(order.discountAmount || 0).toFixed(2));
+    }
+    total.push("TOTAL                  P" + Number(order.total || 0).toFixed(2));
+    if (String(order.paymentMethod || "").toLowerCase().includes("cash")) {
+        total.push("Tendered               P" + Number(order.tendered ?? 0).toFixed(2));
+        total.push("Change                 P" + Number(order.change ?? 0).toFixed(2));
+    }
+    if (order.discountType) {
+        total.push(line, "SC/PWD ID: " + String(order.discountId || ""), "Name: " + String(order.discountName || ""), "Signature over printed name");
+    }
+    total.push(line, "  Thank you! Please come again.", "");
+    const text = [
+        "   Season 3 Kitchen & Cafe",
+        "740 Vitales St., Pasay City,",
+        "Philippines, 1300",
+        "Phone: 09563174336",
+        "FB: Season 3 Kitchen & Cafe",
+        "   " + new Date(order.date || Date.now()).toLocaleString(),
+        line,
+        "Receipt: " + (order.receiptId || ""),
+        "Cashier: " + (order.cashier || ""),
+        "Customer: " + (order.customer || "Walk-in Customer"),
+        "Mode: " + (order.mode || "Dine In") + "  Payment: " + (order.paymentMethod || "Cash"),
+        ...(order.paymentMethod === "G-Cash" && order.referenceNo ? ["Reference: " + order.referenceNo] : []),
+        line,
+        ...items,
+        ...total
+    ].join("\n") + "\x1D\x56\x40" + (settings.kot === false ? "" : "\n\x1D\x56\x40");
+    try {
+        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: text });
+        if (!response.ok) throw new Error("Printer returned HTTP " + response.status);
+        showToast("Receipt sent to printer.", "success");
+    } catch (err) {
+        console.error("Receipt printer request failed:", err);
+        showToast("Could not reach the receipt printer. Check the printer app and try again.", "error");
+    }
 }
 
 // Chart colors follow the active theme — Chart.js paints on canvas, so CSS

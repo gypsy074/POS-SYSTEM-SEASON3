@@ -65,7 +65,7 @@ function apiFetch(path, options = {}) {
         headers["Authorization"] = `Bearer ${token}`;
     }
 
-    const fetchOptions = path.startsWith("/api/orders")
+    const fetchOptions = /^\/api\/(orders|products|inventory|waste)(?:\/|\?|$)/.test(path)
         ? { cache: "no-store", ...options, headers }
         : { ...options, headers };
     return fetch(`${API_BASE_URL}${path}`, fetchOptions).then(response => {

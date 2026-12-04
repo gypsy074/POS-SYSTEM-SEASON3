@@ -150,7 +150,10 @@ function apiFetch(path, options = {}) {
         headers["Authorization"] = `Bearer ${token}`;
     }
 
-    return fetch(`${API_BASE_URL}${path}`, { ...options, headers }).then(response => {
+    const fetchOptions = /^\/api\/(orders|products|inventory|waste)(?:\/|\?|$)/.test(path)
+        ? { cache: "no-store", ...options, headers }
+        : { ...options, headers };
+    return fetch(`${API_BASE_URL}${path}`, fetchOptions).then(response => {
         if (response.status === 401) {
             clearCashierAuth();
             window.location.href = "../login.html";
@@ -797,20 +800,18 @@ async function refreshCashierProducts() {
             const grid = document.getElementById("menuGrid");
             if (grid) window.PosLottie.showMenuLoader(grid);
         }
-        // Fetch both products and inventory supplies together
+        // Fetch menu and supply data together so stock limits match linked inventory.
         const [prodRes, invRes] = await Promise.all([
             apiFetch("/api/products"),
             apiFetch("/api/inventory")
         ]);
 
-        if (!prodRes.ok) {
-            throw new Error("Failed to fetch cashier menu");
+        if (!prodRes.ok || !invRes.ok) {
+            throw new Error("Failed to fetch cashier menu and stock data");
         }
 
         allProducts = await prodRes.json();
-        if (invRes.ok) {
-            allInventoryItems = await invRes.json();
-        }
+        allInventoryItems = await invRes.json();
 
         await refreshBestSellingCounts();
         try {
@@ -851,7 +852,7 @@ async function refreshBestSellingCounts() {
         const orders = await response.json();
         const counts = {};
         (Array.isArray(orders) ? orders : []).forEach(order => {
-            if (order.status === "Voided" || order.status === "Refunded") return;
+            if (order.status !== "Completed") return;
             (order.items || []).forEach(item => {
                 const name = String(item.name || "").trim();
                 if (name) counts[name] = (counts[name] || 0) + Number(item.quantity || 0);
@@ -896,12 +897,16 @@ function syncCashierNotifications() {
     const seenIds = state.initialized ? state.seenIds : restoreSeenProductIds();
     const currentIds = new Set(allProducts.map(product => product._id));
 
-    const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
+    const lowStockItems = allProducts.filter(product => {
+        const stock = getComputedProductStock(product);
+        return isCashierNotificationSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+    });
     const newItems = [];
 
     if (state.initialized) {
         allProducts.forEach(product => {
-            if (!seenIds.has(product._id) && !productIsSoldOut(product)) {
+            if (!seenIds.has(product._id) &&
+                !isCashierNotificationSoldOut(product, getComputedProductStock(product))) {
                 newItems.push(product);
             }
         });
@@ -936,12 +941,13 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         if (newItems.some(newItem => newItem._id === product._id)) {
             return; // already shown as a new item
         }
-        const soldOut = productIsSoldOut(product);
+        const stock = getComputedProductStock(product);
+        const soldOut = isCashierNotificationSoldOut(product, stock);
         entries.push({
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
-            sub: `${productStock(product)} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+            sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
         });
     });
 
@@ -1042,7 +1048,7 @@ function renderCashierHistory() {
             && d.getDate() === today.getDate();
     });
     const todayRevenue = todayOrders.reduce(
-        (sum, order) => (order.status === "Voided" || order.status === "Refunded" ? sum : sum + Number(order.total || 0)),
+        (sum, order) => (order.status === "Completed" ? sum + Number(order.total || 0) : sum),
         0
     );
 
@@ -1058,14 +1064,12 @@ function renderCashierHistory() {
 
     list.innerHTML = filtered.length
         ? filtered.slice(0, 50).map(order => {
-            const isVoided = order.status === "Voided";
             const isRefunded = order.status === "Refunded";
             return `
-            <button type="button" class="history-order-item${isVoided || isRefunded ? " voided" : ""}" data-order-id="${escapeHtml(order._id)}">
+            <button type="button" class="history-order-item${isRefunded ? " refunded" : ""}" data-order-id="${escapeHtml(order._id)}">
                 <div class="history-order-main">
                     <strong>${escapeHtml(order.receiptId)}</strong>
                     <span>${escapeHtml(order.customer)} · ${escapeHtml(order.mode || "Dine In")}</span>
-                    ${isVoided ? `<span class="history-void-badge">VOIDED</span>` : ""}
                     ${isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : ""}
                 </div>
                 <div class="history-order-side">
@@ -1089,7 +1093,6 @@ function showCashierOrderDetail(orderId) {
         return;
     }
 
-    const isVoided = order.status === "Voided";
     const isRefunded = order.status === "Refunded";
 
     detail.innerHTML = `
@@ -1101,10 +1104,7 @@ function showCashierOrderDetail(orderId) {
             <div class="row"><span>Customer</span><strong>${escapeHtml(order.customer)}</strong></div>
             <div class="row"><span>Mode</span><strong>${escapeHtml(order.mode || "Dine In")}</strong></div>
             <div class="row"><span>Payment</span><strong>${escapeHtml(order.paymentMethod || "Cash")}</strong></div>
-            <div class="row"><span>Status</span><strong>${isVoided ? `<span class="history-void-badge">VOIDED</span>` : isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : "Completed"}</strong></div>
-            ${isVoided && order.voidedBy ? `<div class="row"><span>Voided by</span><strong>${escapeHtml(order.voidedBy)}</strong></div>` : ""}
-            ${isVoided && order.voidedAt ? `<div class="row"><span>Voided at</span><strong>${new Date(order.voidedAt).toLocaleString()}</strong></div>` : ""}
-            ${isVoided && order.voidReason ? `<div class="row"><span>Reason</span><strong>${escapeHtml(order.voidReason)}</strong></div>` : ""}
+            <div class="row"><span>Status</span><strong>${isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : escapeHtml(order.status || "Completed")}</strong></div>
             ${order.tableNo ? `<div class="row"><span>Table</span><strong>${escapeHtml(order.tableNo)}</strong></div>` : ""}
         </div>
         <div class="history-items">
@@ -1115,13 +1115,12 @@ function showCashierOrderDetail(orderId) {
                 </div>
             `).join("")}
         </div>
-        <div class="pos-modal-total${isRefunded || isVoided ? " total-reversed" : ""}"><span>Total</span><span>₱${Number(order.total || 0).toFixed(2)}</span></div>
+        <div class="pos-modal-total${isRefunded ? " total-reversed" : ""}"><span>Total</span><span>₱${Number(order.total || 0).toFixed(2)}</span></div>
         <div class="history-detail-actions">
             <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="historyPrintBtn">Print</button>
-            ${!isVoided && !isRefunded ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" id="historyVoidBtn">Void Order</button>` : ""}
             ${isRefunded
                 ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" disabled>Refunded</button>`
-                : !isVoided
+                : order.status === "Completed"
                     ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" id="historyRefundBtn">Refund Order</button>`
                     : ""}
             <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="historyDetailBackBtn">Back to list</button>
@@ -1130,8 +1129,6 @@ function showCashierOrderDetail(orderId) {
     const printBtn = document.getElementById("historyPrintBtn");
     if (printBtn) printBtn.addEventListener("click", () => printReceipt(order));
 
-    const voidBtn = document.getElementById("historyVoidBtn");
-    if (voidBtn) voidBtn.addEventListener("click", () => requestOrderVoid(order._id));
     const refundBtn = document.getElementById("historyRefundBtn");
     if (refundBtn) refundBtn.addEventListener("click", () => requestOrderRefund(order._id));
 
@@ -1189,66 +1186,6 @@ async function fetchRefundOrder(orderId, managerOverridePin = "") {
         playSound("error");
         showPosAlert({
             title: "Refund Failed",
-            icon: "fa-circle-exclamation",
-            iconClass: "danger",
-            bodyHtml: `<p class="pos-modal-note">${escapeHtml(err.message)}</p>`
-        });
-    }
-}
-
-function requestOrderVoid(orderId) {
-    const order = cashierOrders.find(o => o._id === orderId);
-    if (!order || order.status === "Voided" || order.status === "Refunded") {
-        return;
-    }
-
-    showPosConfirm({
-        title: "Void Order",
-        icon: "fa-ban",
-        iconClass: "danger",
-        primaryLabel: "Void Order",
-        bodyHtml: `
-            <p class="pos-modal-note">Voiding <strong>#${escapeHtml(order.receiptId)}</strong> (₱${Number(order.total || 0).toFixed(2)}). Menu stock will be restored. This cannot be undone.</p>
-            <label class="pos-modal-field">
-                <span>Reason (optional)</span>
-                <textarea id="voidReasonInput" rows="3" placeholder="e.g. Customer changed their mind..."></textarea>
-            </label>`
-    }).then(confirmed => {
-        if (!confirmed) return;
-        const input = document.getElementById("voidReasonInput");
-        requestManagerOverride("this void").then(managerOverridePin => {
-            if (managerOverridePin !== null) {
-                fetchVoidOrder(orderId, input ? input.value : "", managerOverridePin);
-            }
-        });
-    });
-}
-
-async function fetchVoidOrder(orderId, reason, managerOverridePin = "") {
-    try {
-        const response = await apiFetch(`/api/orders/${orderId}/void`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ reason, managerOverridePin })
-        });
-        if (!response.ok) {
-            const data = await response.json().catch(() => ({}));
-            throw new Error(data.error || "Failed to void the order.");
-        }
-        playSound("success");
-        const detail = document.getElementById("historyDetail");
-        if (detail) detail.classList.remove("show");
-        showPosAlert({
-            title: "Order Voided",
-            icon: "fa-ban",
-            iconClass: "danger",
-            bodyHtml: `<p class="pos-modal-note">The order was voided and menu stock was restored.</p>`
-        });
-        loadCashierHistory();
-    } catch (err) {
-        playSound("error");
-        showPosAlert({
-            title: "Void Failed",
             icon: "fa-circle-exclamation",
             iconClass: "danger",
             bodyHtml: `<p class="pos-modal-note">${escapeHtml(err.message)}</p>`
@@ -1345,6 +1282,10 @@ function productIsSoldOut(product) {
 
 function productIsLowStock(product) {
     return !productIsSoldOut(product) && productStock(product) <= Number(product.lowStockThreshold ?? 10);
+}
+
+function isCashierNotificationSoldOut(product, stock = getComputedProductStock(product)) {
+    return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
 }
 
 function displayCategoryItems(category, searchTerm = "", animate = true) {
@@ -2035,7 +1976,13 @@ async function submitOrder() {
             bestSellingCounts[item.name] = (bestSellingCounts[item.name] || 0) + Number(item.quantity || 0);
         });
         playSound("success");
-        printReceipt(createdOrder);
+        let receiptPrintFailed = false;
+        try {
+            printReceipt(createdOrder);
+        } catch (printError) {
+            console.error("Receipt printing failed after the order was saved:", printError);
+            receiptPrintFailed = true;
+        }
 
         const changeGiven = selectedPayment === "cash"
             ? `<div class="row"><span>Change</span><strong>₱${Number(createdOrder.change ?? Math.max(0, tenderedAmount - Number(payload.total))).toFixed(2)}</strong></div>`
@@ -2059,6 +2006,7 @@ async function submitOrder() {
                     <div class="row"><span>Total</span><strong>₱${Number(createdOrder.total ?? payload.total).toFixed(2)}</strong></div>
                     ${changeGiven}
                 </div>
+                ${receiptPrintFailed ? '<p class="pos-modal-note">The order was placed, but the receipt could not be prepared. You can print it from order history.</p>' : ""}
                 <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="printReceiptBtn">Print receipt</button>`,
             buttonLabel: "Done",
             afterDom: body => {
@@ -2216,8 +2164,9 @@ function groupOrderItemsByStation(order) {
 }
 
 function buildKotHtml(order, settings) {
-    const items = (order.items || []).map(item => `
-        <div class="print-line kot-line"><span>${escapeHtml(item.name)}</span><strong>× ${item.quantity}</strong></div>
+    const { kitchen, barista } = groupOrderItemsByStation(order);
+    const renderItems = items => items.map(item => `
+        <div class="print-line kot-line"><span>${escapeHtml(item.name)}</span><strong>× ${Number(item.quantity || 0)}</strong></div>
     `).join("");
     const kitchenHtml = renderItems(kitchen);
     const baristaHtml = renderItems(barista);
@@ -2250,14 +2199,16 @@ function buildKotText(order) {
         "Customer: " + (order.customer || "Walk-in Customer"),
         "Time: " + new Date(order.date || Date.now()).toLocaleTimeString()
     ];
-    const items = (order.items || []).map(it => {
+    const formatItem = it => {
         const name = String(it.name || "");
         const qty = Number(it.quantity || 0);
         const left = name.length > 22 ? name.slice(0, 21) + "." : name;
         const right = "x" + qty;
         const pad = Math.max(2, 30 - left.length - right.length);
         return left + " ".repeat(pad) + right;
-    });
+    };
+    const kitchenItems = kitchen.map(formatItem);
+    const baristaItems = barista.map(formatItem);
 
     const sections = [meta.concat(line, kitchenItems)];
     if (baristaItems.length) {

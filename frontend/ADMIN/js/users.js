@@ -189,6 +189,8 @@ async function deleteUser() {
 
 // ── Data Loader & Renderer ─────────────────────────────────────────────────
 
+let userPage = 1;
+
 async function loadLiveUserData() {
     try {
         const response = await apiFetch("/api/users");
@@ -206,7 +208,10 @@ function renderUserTable(users) {
     const tbody = document.getElementById("userTableBody");
     if (!tbody) return;
 
-    tbody.innerHTML = users.map(user => `
+    const totalPages = Math.max(1, Math.ceil(users.length / ADMIN_PAGE_SIZE));
+    userPage = Math.min(userPage, totalPages);
+    const visibleUsers = users.slice((userPage - 1) * ADMIN_PAGE_SIZE, userPage * ADMIN_PAGE_SIZE);
+    tbody.innerHTML = visibleUsers.map(user => `
         <tr data-user-id="${user._id}">
             <td>${escapeHtml(user._id)}</td>
             <td>${escapeHtml(user.username)}</td>
@@ -214,5 +219,9 @@ function renderUserTable(users) {
             <td>${escapeHtml(user.status)}</td>
             <td>${escapeHtml(user.date)}</td>
         </tr>
-    `).join("");
+    `).join("") || `<tr><td colspan="5" class="tx-empty">No user accounts found.</td></tr>`;
+    renderAdminPagination("userPagination", userPage, totalPages, page => {
+        userPage = page;
+        renderUserTable(allUsers);
+    });
 }

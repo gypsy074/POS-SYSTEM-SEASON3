@@ -574,24 +574,6 @@ body.banner-visible .app-container {
   color: var(--text-muted);
 }
 
-.history-order-item.voided {
-  opacity: 0.55;
-}
-.history-order-item.voided:hover {
-  opacity: 0.8;
-}
-.history-void-badge {
-  display: inline-block;
-  background: #c0392b;
-  color: white;
-  font-size: 0.62rem;
-  font-weight: 800;
-  letter-spacing: 1px;
-  border-radius: 999px;
-  padding: 2px 8px;
-  width: fit-content;
-}
-
 .history-empty {
   text-align: center;
   color: var(--text-muted);
