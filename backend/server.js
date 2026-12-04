@@ -441,10 +441,6 @@ async function syncProductsFromInventory(productIds) {
     }
 }
 
-// Ingredient tracking: every sale or waste of a menu product moves its
-// linked supply items by `quantity × unitsPerSale` — forward on sales and
-// waste, backward on voids. Sold-out flags follow the ledger, mirroring the
-// menu flow. Returns the linked items (callers use this for verification).
 async function shiftLinkedSupplies(productName, quantity, sign) {
     const product = await Product.findOne({ name: productName }).select('_id');
     if (!product) return [];

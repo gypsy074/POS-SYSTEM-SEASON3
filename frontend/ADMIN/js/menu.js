@@ -51,6 +51,7 @@ function getMenuAvailability(product) {
     }
     return "available";
 }
+let menuPage = 1;
 
 function setupMenuTableFilters() {
     const search = document.getElementById("menuTableSearch");
@@ -59,18 +60,21 @@ function setupMenuTableFilters() {
     if (search) {
         search.addEventListener("input", () => {
             menuTableSearch = search.value.trim().toLowerCase();
+            menuPage = 1;
             renderMenuTable(allProducts);
         });
     }
     if (category) {
         category.addEventListener("change", () => {
             menuTableCategory = category.value;
+            menuPage = 1;
             renderMenuTable(allProducts);
         });
     }
     if (availability) {
         availability.addEventListener("change", () => {
             menuTableAvailability = availability.value;
+            menuPage = 1;
             renderMenuTable(allProducts);
         });
     }
@@ -658,10 +662,13 @@ function renderMenuTable(products) {
         ].join(" ").toLowerCase().includes(menuTableSearch))
         .slice()
         .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }));
+    const totalPages = Math.max(1, Math.ceil(visibleProducts.length / ADMIN_PAGE_SIZE));
+    menuPage = Math.min(menuPage, totalPages);
+    const pageProducts = visibleProducts.slice((menuPage - 1) * ADMIN_PAGE_SIZE, menuPage * ADMIN_PAGE_SIZE);
 
     const invList = (Array.isArray(window.allInventory) ? window.allInventory : (typeof allInventory !== "undefined" && Array.isArray(allInventory) ? allInventory : []));
 
-    tbody.innerHTML = visibleProducts.map(product => {
+    tbody.innerHTML = pageProducts.map(product => {
         const linkedInv = invList.filter(inv => {
             const ids = Array.isArray(inv.menuProductIds) ? inv.menuProductIds.map(String) : [];
             if (inv.menuProductId) ids.push(String(inv.menuProductId));
@@ -689,4 +696,8 @@ function renderMenuTable(products) {
         </tr>
     `;
     }).join("") || `<tr><td colspan="6" class="tx-empty">No menu items match the current filter.</td></tr>`;
+    renderAdminPagination("menuPagination", menuPage, totalPages, page => {
+        menuPage = page;
+        renderMenuTable(allProducts);
+    });
 }

@@ -10,6 +10,7 @@
 let inventorySearch = "";
 let inventoryFilterCategory = "";
 let inventoryFilterStatus = "";
+let inventoryPage = 1;
 
 // ── Setup ──────────────────────────────────────────────────────────────────
 
@@ -95,14 +96,17 @@ function setupInventoryFilters() {
 
     if (searchInput) searchInput.addEventListener("input", () => {
         inventorySearch = searchInput.value.trim().toLowerCase();
+        inventoryPage = 1;
         renderInventoryTable(allInventory);
     });
     if (categorySel) categorySel.addEventListener("change", () => {
         inventoryFilterCategory = categorySel.value;
+        inventoryPage = 1;
         renderInventoryTable(allInventory);
     });
     if (statusSel) statusSel.addEventListener("change", () => {
         inventoryFilterStatus = statusSel.value;
+        inventoryPage = 1;
         renderInventoryTable(allInventory);
     });
     setupInventoryLinkPicker();
@@ -618,10 +622,14 @@ function renderInventoryTable(items) {
                     No inventory items match. ${(items || []).length ? "Try clearing the filters." : "Add your first supply item with the form."}
                 </td>
             </tr>`;
+        renderAdminPagination("inventoryPagination", 1, 1, () => {});
         return;
     }
 
-    tbody.innerHTML = filtered.map(item => {
+    const totalPages = Math.max(1, Math.ceil(filtered.length / ADMIN_PAGE_SIZE));
+    inventoryPage = Math.min(inventoryPage, totalPages);
+    const visibleItems = filtered.slice((inventoryPage - 1) * ADMIN_PAGE_SIZE, inventoryPage * ADMIN_PAGE_SIZE);
+    tbody.innerHTML = visibleItems.map(item => {
         const stock = Number(item.stock ?? 0);
         const threshold = Number(item.lowStockThreshold ?? item.minStock ?? 10);
         const low = stock <= threshold;
@@ -661,4 +669,8 @@ function renderInventoryTable(items) {
             </td>
         </tr>`;
     }).join("");
+    renderAdminPagination("inventoryPagination", inventoryPage, totalPages, page => {
+        inventoryPage = page;
+        renderInventoryTable(allInventory);
+    });
 }

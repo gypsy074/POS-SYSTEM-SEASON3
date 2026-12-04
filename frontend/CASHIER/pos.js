@@ -150,7 +150,10 @@ function apiFetch(path, options = {}) {
         headers["Authorization"] = `Bearer ${token}`;
     }
 
-    return fetch(`${API_BASE_URL}${path}`, { ...options, headers }).then(response => {
+    const fetchOptions = /^\/api\/(orders|products|inventory|waste)(?:\/|\?|$)/.test(path)
+        ? { cache: "no-store", ...options, headers }
+        : { ...options, headers };
+    return fetch(`${API_BASE_URL}${path}`, fetchOptions).then(response => {
         if (response.status === 401) {
             clearCashierAuth();
             window.location.href = "../login.html";
@@ -912,20 +915,18 @@ async function refreshCashierProducts() {
             const grid = document.getElementById("menuGrid");
             if (grid) window.PosLottie.showMenuLoader(grid);
         }
-        // Fetch both products and inventory supplies together
+        // Fetch menu and supply data together so stock limits match linked inventory.
         const [prodRes, invRes] = await Promise.all([
             apiFetch("/api/products"),
             apiFetch("/api/inventory")
         ]);
 
-        if (!prodRes.ok) {
-            throw new Error("Failed to fetch cashier menu");
+        if (!prodRes.ok || !invRes.ok) {
+            throw new Error("Failed to fetch cashier menu and stock data");
         }
 
         allProducts = await prodRes.json();
-        if (invRes.ok) {
-            allInventoryItems = await invRes.json();
-        }
+        allInventoryItems = await invRes.json();
 
         await refreshBestSellingCounts();
         try {
@@ -966,7 +967,7 @@ async function refreshBestSellingCounts() {
         const orders = await response.json();
         const counts = {};
         (Array.isArray(orders) ? orders : []).forEach(order => {
-            if (order.status === "Voided" || order.status === "Refunded") return;
+            if (order.status !== "Completed") return;
             (order.items || []).forEach(item => {
                 const key = bestSellingItemKey(item);
                 if (key) counts[key] = (counts[key] || 0) + Number(item.quantity || 0);
@@ -1048,12 +1049,16 @@ function syncCashierNotifications() {
     const seenIds = state.initialized ? state.seenIds : restoreSeenProductIds();
     const currentIds = new Set(allProducts.map(product => product._id));
 
-    const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
+    const lowStockItems = allProducts.filter(product => {
+        const stock = getComputedProductStock(product);
+        return isCashierNotificationSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+    });
     const newItems = [];
 
     if (state.initialized) {
         allProducts.forEach(product => {
-            if (!seenIds.has(product._id) && !productIsSoldOut(product)) {
+            if (!seenIds.has(product._id) &&
+                !isCashierNotificationSoldOut(product, getComputedProductStock(product))) {
                 newItems.push(product);
             }
         });
@@ -1088,12 +1093,13 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         if (newItems.some(newItem => newItem._id === product._id)) {
             return; // already shown as a new item
         }
-        const soldOut = productIsSoldOut(product);
+        const stock = getComputedProductStock(product);
+        const soldOut = isCashierNotificationSoldOut(product, stock);
         entries.push({
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
-            sub: `${productStock(product)} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+            sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
         });
     });
 
@@ -1194,7 +1200,7 @@ function renderCashierHistory() {
             && d.getDate() === today.getDate();
     });
     const todayRevenue = todayOrders.reduce(
-        (sum, order) => (order.status === "Voided" || order.status === "Refunded" ? sum : sum + Number(order.total || 0)),
+        (sum, order) => (order.status === "Completed" ? sum + Number(order.total || 0) : sum),
         0
     );
 
@@ -1210,14 +1216,12 @@ function renderCashierHistory() {
 
     list.innerHTML = filtered.length
         ? filtered.slice(0, 50).map(order => {
-            const isVoided = order.status === "Voided";
             const isRefunded = order.status === "Refunded";
             return `
-            <button type="button" class="history-order-item${isVoided || isRefunded ? " voided" : ""}" data-order-id="${escapeHtml(order._id)}">
+            <button type="button" class="history-order-item${isRefunded ? " refunded" : ""}" data-order-id="${escapeHtml(order._id)}">
                 <div class="history-order-main">
                     <strong>${escapeHtml(order.receiptId)}</strong>
                     <span>${escapeHtml(order.customer)} · ${escapeHtml(order.mode || "Dine In")}</span>
-                    ${isVoided ? `<span class="history-void-badge">VOIDED</span>` : ""}
                     ${isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : ""}
                 </div>
                 <div class="history-order-side">
@@ -1241,8 +1245,8 @@ function showCashierOrderDetail(orderId) {
         return;
     }
 
-    const isVoided = order.status === "Voided";
     const isRefunded = order.status === "Refunded";
+    const isVoided = order.status === "Voided";
 
     detail.innerHTML = `
         <div class="history-detail-head">
@@ -1253,7 +1257,7 @@ function showCashierOrderDetail(orderId) {
             <div class="row"><span>Customer</span><strong>${escapeHtml(order.customer)}</strong></div>
             <div class="row"><span>Mode</span><strong>${escapeHtml(order.mode || "Dine In")}</strong></div>
             <div class="row"><span>Payment</span><strong>${escapeHtml(order.paymentMethod || "Cash")}</strong></div>
-            <div class="row"><span>Status</span><strong>${isVoided ? `<span class="history-void-badge">VOIDED</span>` : isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : "Completed"}</strong></div>
+            <div class="row"><span>Status</span><strong>${isVoided ? `<span class="history-void-badge">VOIDED</span>` : isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : escapeHtml(order.status || "Completed")}</strong></div>
             ${isVoided && order.voidedBy ? `<div class="row"><span>Voided by</span><strong>${escapeHtml(order.voidedBy)}</strong></div>` : ""}
             ${isVoided && order.voidedAt ? `<div class="row"><span>Voided at</span><strong>${new Date(order.voidedAt).toLocaleString()}</strong></div>` : ""}
             ${isVoided && order.voidReason ? `<div class="row"><span>Reason</span><strong>${escapeHtml(order.voidReason)}</strong></div>` : ""}
@@ -1270,13 +1274,12 @@ function showCashierOrderDetail(orderId) {
                 </div>
             `).join("")}
         </div>
-        <div class="pos-modal-total${isRefunded || isVoided ? " total-reversed" : ""}"><span>Total</span><span>₱${Number(order.total || 0).toFixed(2)}</span></div>
+        <div class="pos-modal-total${isRefunded ? " total-reversed" : ""}"><span>Total</span><span>₱${Number(order.total || 0).toFixed(2)}</span></div>
         <div class="history-detail-actions">
             <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="historyPrintBtn">Print</button>
-            ${!isVoided && !isRefunded ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" id="historyVoidBtn">Void Order</button>` : ""}
             ${isRefunded
                 ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" disabled>Refunded</button>`
-                : !isVoided
+                : order.status === "Completed"
                     ? `<button type="button" class="pos-modal-btn pos-modal-btn-danger" id="historyRefundBtn">Refund Order</button>`
                     : ""}
             <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="historyDetailBackBtn">Back to list</button>
@@ -1285,8 +1288,6 @@ function showCashierOrderDetail(orderId) {
     const printBtn = document.getElementById("historyPrintBtn");
     if (printBtn) printBtn.addEventListener("click", () => printReceipt(order));
 
-    const voidBtn = document.getElementById("historyVoidBtn");
-    if (voidBtn) voidBtn.addEventListener("click", () => requestOrderVoid(order._id));
     const refundBtn = document.getElementById("historyRefundBtn");
     if (refundBtn) refundBtn.addEventListener("click", () => requestOrderRefund(order._id));
 
@@ -1514,6 +1515,10 @@ function productIsSoldOut(product) {
 
 function productIsLowStock(product) {
     return !productIsSoldOut(product) && productStock(product) <= Number(product.lowStockThreshold ?? 10);
+}
+
+function isCashierNotificationSoldOut(product, stock = getComputedProductStock(product)) {
+    return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
 }
 
 function displayCategoryItems(category, searchTerm = "", animate = true, preserveScroll = false) {
@@ -2252,7 +2257,13 @@ async function submitOrder() {
             if (key) bestSellingCounts[key] = (bestSellingCounts[key] || 0) + Number(item.quantity || 0);
         });
         playSound("success");
-        printReceipt(createdOrder);
+        let receiptPrintFailed = false;
+        try {
+            printReceipt(createdOrder);
+        } catch (printError) {
+            console.error("Receipt printing failed after the order was saved:", printError);
+            receiptPrintFailed = true;
+        }
 
         const changeGiven = selectedPayment === "cash"
             ? `<div class="row"><span>Change</span><strong>₱${Number(createdOrder.change ?? Math.max(0, tenderedAmount - Number(payload.total))).toFixed(2)}</strong></div>`
@@ -2276,6 +2287,7 @@ async function submitOrder() {
                     <div class="row"><span>Total</span><strong>₱${Number(createdOrder.total ?? payload.total).toFixed(2)}</strong></div>
                     ${changeGiven}
                 </div>
+                ${receiptPrintFailed ? '<p class="pos-modal-note">The order was placed, but the receipt could not be prepared. You can print it from order history.</p>' : ""}
                 <button type="button" class="pos-modal-btn pos-modal-btn-secondary" id="printReceiptBtn">Print receipt</button>`,
             buttonLabel: "Done",
             afterDom: body => {
@@ -2467,14 +2479,15 @@ function buildKotText(order) {
         "Customer: " + (order.customer || "Walk-in Customer"),
         "Time: " + new Date(order.date || Date.now()).toLocaleTimeString()
     ];
-    const formatItems = items => items.map(it => {
+    const formatItem = it => {
         const name = String(it.name || "");
         const qty = Number(it.quantity || 0);
         const left = name.length > 22 ? name.slice(0, 21) + "." : name;
         const right = "x" + qty;
         const pad = Math.max(2, 30 - left.length - right.length);
         return left + " ".repeat(pad) + right;
-    });
+    };
+    const formatItems = items => items.map(formatItem);
 
     const sections = [];
     if (kitchen.length) sections.push(["*** KITCHEN ORDER ***"].concat(meta, line, formatItems(kitchen)));

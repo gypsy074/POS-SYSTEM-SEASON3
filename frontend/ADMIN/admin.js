@@ -218,14 +218,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     const exportBtn = document.getElementById("exportCsvBtn");
     if (exportBtn) exportBtn.addEventListener("click", exportSalesExcel);
 
-    // Auto-refresh the active view + notification badge every 25s.
+    // Refresh the active view and notification source data every 25 seconds.
     // Ticks are skipped while the tab is hidden or a previous load is still
     // in flight, so backgrounded tabs and slow connections never pile up work.
     let autoRefreshPending = false;
     setInterval(() => {
         if (document.hidden || autoRefreshPending) return;
         autoRefreshPending = true;
-        refreshCurrentPanel().finally(() => {
+        Promise.allSettled([refreshCurrentPanel(), refreshNotificationSources()]).finally(() => {
             autoRefreshPending = false;
             renderNotifications();
         });
@@ -235,7 +235,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     // line/radar charts never render with half-loaded state.
     const dashboardLoad = loadLiveDashboardData();
     const menuLoad = loadLiveMenuData();
-    Promise.allSettled([dashboardLoad, menuLoad]).then(() => {
+    const notificationLoad = refreshNotificationSources();
+    Promise.allSettled([dashboardLoad, menuLoad, notificationLoad]).then(() => {
         renderSalesCharts(latestOrders, allProducts);
         populateInventoryLinkSelect();
     });
