@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS">
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png">
     <link rel="stylesheet" href="/js/pwa.css?v=5">
-    <link rel="stylesheet" href="admin.css?v=42">
+    <link rel="stylesheet" href="admin.css?v=45">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
 </head>
@@ -56,7 +56,8 @@
                         <button class="icon-circle white-btn" type="button" id="refreshAdminBtn"
                             title="Refresh current view"><i class="fas fa-rotate-right"></i></button>
                         <button class="icon-circle white-btn" type="button" id="notificationsBtn"
-                            title="Notifications">
+                            title="Notifications" aria-label="Notifications" aria-controls="notificationDropdown"
+                            aria-expanded="false">
                             <i class="fas fa-bell"></i>
                             <span class="notification-badge" id="notificationBadge" style="display: none;">0</span>
                         </button>
@@ -157,6 +158,7 @@
                                         <th>Date</th>
                                         <th>Receipt Number</th>
                                         <th>Items</th>
+                                        <th>Total Qty</th>
                                         <th>Total</th>
                                         <th>Payment</th>
                                         <th>Order Type</th>
@@ -168,6 +170,7 @@
                                         <th><input type="search" data-tx-filter="date" placeholder="Filter date/time" aria-label="Filter date and time"></th>
                                         <th><input type="search" data-tx-filter="receiptId" placeholder="Filter receipt" aria-label="Filter receipt number"></th>
                                         <th><input type="search" data-tx-filter="items" placeholder="Filter item" aria-label="Filter items"></th>
+                                        <th><input type="search" data-tx-filter="totalQuantity" placeholder="Filter quantity" aria-label="Filter total item quantity"></th>
                                         <th><input type="search" data-tx-filter="total" placeholder="Filter total" aria-label="Filter total"></th>
                                         <th><input type="search" data-tx-filter="paymentMethod" placeholder="Filter payment" aria-label="Filter payment method"></th>
                                         <th><input type="search" data-tx-filter="mode" placeholder="Filter type" aria-label="Filter order type"></th>
@@ -361,6 +364,7 @@
                                     <th>Stock</th>
                                     <th>Status</th>
                                     <th>Date Added</th>
+                                    <th>Actions</th>
                                 </tr>
                             </thead>
                             <tbody id="menuItemsTableBody"></tbody>
@@ -683,9 +687,15 @@
                     <section class="transactions-section">
                         <div class="section-header">
                             <i class="fas fa-clipboard-list"></i> System Activity
-                            <div class="audit-filter-group" style="display: flex; gap: 10px; align-items: center; margin-left: auto;">
-                                <input type="date" id="auditFrom" class="audit-date-filter" title="From date">
-                                <input type="date" id="auditTo" class="audit-date-filter" title="To date">
+                            <div class="audit-filter-group">
+                                <label class="audit-date-field">
+                                    <span>Start date</span>
+                                    <input type="date" id="auditFrom" class="audit-date-filter">
+                                </label>
+                                <label class="audit-date-field">
+                                    <span>End date</span>
+                                    <input type="date" id="auditTo" class="audit-date-filter">
+                                </label>
                                 <button type="button" class="csv-export-btn" id="exportAuditCsvBtn"
                                     title="Export audit log as an Excel workbook"><i class="fas fa-file-excel"></i> Export Excel</button>
                             </div>
@@ -782,15 +792,15 @@
 
     <!-- Reusable Components -->
     <script src="js/sidebar.js?v=29"></script>
-    <script src="js/header.js?v=41"></script>
+    <script src="js/header.js?v=42"></script>
 
     <!-- Feature Modules -->
-    <script src="js/dashboard.js?v=49"></script>
+    <script src="js/dashboard.js?v=53"></script>
     <script src="js/insights.js?v=42"></script>
-    <script src="js/menu.js?v=44"></script>
+    <script src="js/menu.js?v=45"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
     <script src="js/users.js?v=45"></script>
-    <script src="js/inventory.js?v=45"></script>
+    <script src="js/inventory.js?v=46"></script>
     <script src="js/restock.js?v=3"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=1"></script>

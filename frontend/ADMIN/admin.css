@@ -315,6 +315,7 @@ body {
 .notification-item > div {
     display: flex;
     flex-direction: column;
+    min-width: 0;
 }
 
 .notification-item strong {
@@ -325,6 +326,7 @@ body {
 .notification-item span {
     font-size: 0.75rem;
     color: #777;
+    overflow-wrap: anywhere;
 }
 
 .notification-item-danger > i {
@@ -343,6 +345,19 @@ button.notification-item {
 
 body.dark button.notification-item:hover {
     background: #3a2d1f;
+}
+
+button.notification-item:focus-visible {
+    outline: 2px solid var(--accent-brown);
+    outline-offset: -2px;
+}
+
+.notification-target-row td {
+    background: rgba(195, 129, 70, 0.14);
+}
+
+body.dark .notification-target-row td {
+    background: rgba(195, 129, 70, 0.2);
 }
 
 /* ── Today at a Glance ─────────────────────────────────────────────────── */
@@ -1074,6 +1089,14 @@ td {
     font-size: 0.8rem;
 }
 
+.pagination-ellipsis {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    color: var(--text-muted);
+}
+
 .transaction-pagination button {
     min-width: 32px;
     height: 32px;
@@ -1097,6 +1120,23 @@ td {
 .transaction-pagination button:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+}
+
+body.dark .transaction-pagination button {
+    border-color: #4a3a2c;
+    background: #3a2d1f;
+    color: #e8dccb;
+}
+
+body.dark .transaction-pagination button:hover:not(:disabled),
+body.dark .transaction-pagination button.active {
+    border-color: var(--accent-brown);
+    background: var(--accent-brown);
+    color: #fff;
+}
+
+body.dark .pagination-ellipsis {
+    color: #b09a80;
 }
 
 .tx-action-cell {
@@ -2427,6 +2467,22 @@ body.dark .filter-option:hover {
     font-size: 0.8rem;
     color: var(--dark-brown);
     outline: none;
+}
+
+.audit-filter-group {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    margin-left: auto;
+}
+
+.audit-date-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--text-dark);
+    font-size: 0.72rem;
+    font-weight: 600;
 }
 
 .audit-action-badge {

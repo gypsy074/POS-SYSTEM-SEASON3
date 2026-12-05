@@ -840,9 +840,7 @@ function setupCashierControls() {
                 } else {
                     closeCashierProfileDropdown();
                     dropdown.classList.add("show");
-                }
-                if (!wasOpen) {
-                    dismissSeenNotifications();
+                    notificationTrigger.setAttribute("aria-expanded", "true");
                 }
             }
         });
@@ -1022,6 +1020,7 @@ function getTopSellingProducts(products) {
 
 let cashierNotificationState = {
     seenIds: new Set(),
+    pendingNewIds: new Set(),
     initialized: false,
     lastLowStockCount: 0
 };
@@ -1050,20 +1049,27 @@ function syncCashierNotifications() {
     const currentIds = new Set(allProducts.map(product => product._id));
 
     const lowStockItems = allProducts.filter(product => {
-        const stock = getComputedProductStock(product);
+        const stock = productStock(product);
         return isCashierNotificationSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+    }).sort((a, b) => {
+        const soldOutDifference = Number(isCashierNotificationSoldOut(b)) - Number(isCashierNotificationSoldOut(a));
+        if (soldOutDifference) return soldOutDifference;
+        const stockDifference = productStock(a) - productStock(b);
+        return stockDifference || String(a.name || "").localeCompare(String(b.name || ""));
     });
     const newItems = [];
 
     if (state.initialized) {
         allProducts.forEach(product => {
             if (!seenIds.has(product._id) &&
-                !isCashierNotificationSoldOut(product, getComputedProductStock(product))) {
-                newItems.push(product);
+                !isCashierNotificationSoldOut(product, productStock(product))) {
+                state.pendingNewIds.add(String(product._id));
             }
         });
     }
 
+    state.pendingNewIds = new Set([...state.pendingNewIds].filter(id => currentIds.has(id)));
+    newItems.push(...allProducts.filter(product => state.pendingNewIds.has(String(product._id))));
     state.seenIds = new Set(currentIds);
     state.initialized = true;
     saveSeenProductIds();
@@ -1080,38 +1086,38 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
 
     const entries = [];
 
-    newItems.forEach(product => {
-        entries.push({
-            cls: "notification-item-success",
-            icon: "fa-circle-plus",
-            title: `New item — ${product.name}`,
-            sub: `${product.category || "Uncategorized"} · ₱${Number(product.price || 0).toFixed(2)}`
-        });
-    });
-
     lowStockItems.forEach(product => {
-        if (newItems.some(newItem => newItem._id === product._id)) {
-            return; // already shown as a new item
-        }
-        const stock = getComputedProductStock(product);
+        const stock = productStock(product);
         const soldOut = isCashierNotificationSoldOut(product, stock);
         entries.push({
+            productId: product._id,
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
-            sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+            sub: `${soldOut ? "Out of stock" : `${stock} available`} · threshold ${Number(product.lowStockThreshold ?? 10)} · Tap to view item`
+        });
+    });
+
+    newItems.forEach(product => {
+        entries.push({
+            productId: product._id,
+            cls: "notification-item-success",
+            icon: "fa-circle-plus",
+            title: `New item — ${product.name}`,
+            sub: `${product.category || "Uncategorized"} · ₱${Number(product.price || 0).toFixed(2)} · Tap to view item`
         });
     });
 
     panel.innerHTML = entries.length
         ? entries.map(entry => `
-            <div class="notification-item ${entry.cls}">
+            <button type="button" class="notification-item ${entry.cls}" data-product-id="${escapeHtml(entry.productId)}"
+                aria-label="${escapeHtml(entry.title)}. Open menu item.">
                 <i class="fa-solid ${entry.icon}"></i>
                 <div>
                     <strong>${escapeHtml(entry.title)}</strong>
                     <span>${escapeHtml(entry.sub)}</span>
                 </div>
-            </div>
+            </button>
         `).join("")
         : `<div class="notification-item">
                 <i class="fa-solid fa-circle-check"></i>
@@ -1120,6 +1126,30 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
                     <span>No low-stock alerts right now</span>
                 </div>
             </div>`;
+
+    if (!panel.dataset.notificationActionsBound) {
+        panel.dataset.notificationActionsBound = "true";
+        panel.addEventListener("click", event => {
+            const notification = event.target.closest(".notification-item[data-product-id]");
+            if (!notification) return;
+            const product = allProducts.find(item => String(item._id) === notification.dataset.productId);
+            if (!product) return;
+
+            dismissSeenNotifications(notification.dataset.productId);
+            closeCashierNotificationDropdown();
+            activeCategory = "All";
+            const searchInput = document.getElementById("searchInput");
+            if (searchInput) searchInput.value = product.name;
+            displayCategoryItems("All", product.name, false);
+
+            const grid = document.getElementById("menuGrid");
+            if (grid) {
+                const targetButton = Array.from(grid.querySelectorAll("[data-product-id]"))
+                    .find(button => button.dataset.productId === notification.dataset.productId);
+                targetButton?.closest(".food-card")?.scrollIntoView({ block: "center", behavior: "smooth" });
+            }
+        });
+    }
 }
 
 function updateCashierNotificationBadge(count) {
@@ -1150,15 +1180,12 @@ function updateCashierNotificationBadge(count) {
     cashierNotificationState.lastLowStockCount = count;
 }
 
-function dismissSeenNotifications() {
-    // Mark current products as seen so "new item" alerts don't repeat.
-    cashierNotificationState.seenIds = new Set(allProducts.map(product => product._id));
-    saveSeenProductIds();
-
-    // Re-render immediately so the panel + badge reflect only real alerts.
+function dismissSeenNotifications(productId) {
+    if (productId) cashierNotificationState.pendingNewIds.delete(String(productId));
     const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
-    renderCashierNotificationPanel(lowStockItems, []);
-    updateCashierNotificationBadge(lowStockItems.length);
+    const newItems = allProducts.filter(product => cashierNotificationState.pendingNewIds.has(String(product._id)));
+    renderCashierNotificationPanel(lowStockItems, newItems);
+    updateCashierNotificationBadge(lowStockItems.length + newItems.length);
 }
 
 /* ==========================================================================
@@ -1517,7 +1544,7 @@ function productIsLowStock(product) {
     return !productIsSoldOut(product) && productStock(product) <= Number(product.lowStockThreshold ?? 10);
 }
 
-function isCashierNotificationSoldOut(product, stock = getComputedProductStock(product)) {
+function isCashierNotificationSoldOut(product, stock = productStock(product)) {
     return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
 }
 
@@ -3171,6 +3198,8 @@ function setupWasteLogForm() {
 function closeCashierNotificationDropdown() {
     const dropdown = document.getElementById("notificationDropdown");
     if (dropdown) dropdown.classList.remove("show");
+    const trigger = document.getElementById("notificationTrigger");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
 }
 
 function closeCashierProfileDropdown() {

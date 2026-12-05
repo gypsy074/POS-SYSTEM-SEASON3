@@ -26,6 +26,7 @@ function setupMenuTableSelection() {
     if (!menuTableBody) return;
 
     menuTableBody.addEventListener("click", event => {
+        if (event.target.closest(".restock-btn")) return;
         const row = event.target.closest("tr[data-product-id]");
         if (!row) return;
 
@@ -40,6 +41,20 @@ function setupMenuTableSelection() {
 let menuTableSearch = "";
 let menuTableCategory = "";
 let menuTableAvailability = "";
+let pendingMenuNotificationProductId = "";
+
+function prepareMenuProductNotification(productId) {
+    pendingMenuNotificationProductId = String(productId);
+    menuTableSearch = "";
+    menuTableCategory = "";
+    menuTableAvailability = "";
+    const search = document.getElementById("menuTableSearch");
+    const category = document.getElementById("menuTableCategoryFilter");
+    const availability = document.getElementById("menuTableAvailabilityFilter");
+    if (search) search.value = "";
+    if (category) category.value = "";
+    if (availability) availability.value = "";
+}
 
 function getMenuAvailability(product) {
     const stock = Number(product.stock ?? 0);
@@ -662,6 +677,10 @@ function renderMenuTable(products) {
         ].join(" ").toLowerCase().includes(menuTableSearch))
         .slice()
         .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }));
+    if (pendingMenuNotificationProductId) {
+        const targetIndex = visibleProducts.findIndex(product => String(product._id) === pendingMenuNotificationProductId);
+        if (targetIndex >= 0) menuPage = Math.floor(targetIndex / ADMIN_PAGE_SIZE) + 1;
+    }
     const totalPages = Math.max(1, Math.ceil(visibleProducts.length / ADMIN_PAGE_SIZE));
     menuPage = Math.min(menuPage, totalPages);
     const pageProducts = visibleProducts.slice((menuPage - 1) * ADMIN_PAGE_SIZE, menuPage * ADMIN_PAGE_SIZE);
@@ -682,9 +701,10 @@ function renderMenuTable(products) {
             : availability === "low-stock" ? "Low Stock"
                 : "Available";
         const stock = Number(product.stock ?? 0);
+        const isNotificationTarget = String(product._id) === pendingMenuNotificationProductId;
 
         return `
-        <tr data-product-id="${product._id}">
+        <tr data-product-id="${escapeHtml(product._id)}"${isNotificationTarget ? ' class="notification-target-row"' : ""}>
             <td>${escapeHtml(product.name)}${linkedBadge}</td>
             <td>${escapeHtml(product.category)}</td>
             <td>₱${Number(product.price).toFixed(2)}</td>
@@ -693,11 +713,19 @@ function renderMenuTable(products) {
             </td>
             <td><span class="menu-availability-badge menu-availability-${availability}">${stockLabel}</span></td>
             <td>${escapeHtml(product.date)}</td>
+            <td><button type="button" class="restock-btn" data-restock-id="${escapeHtml(product._id)}" data-restock-type="menu"
+                aria-label="Restock ${escapeHtml(product.name)}">+ Restock</button></td>
         </tr>
     `;
-    }).join("") || `<tr><td colspan="6" class="tx-empty">No menu items match the current filter.</td></tr>`;
+    }).join("") || `<tr><td colspan="7" class="tx-empty">No menu items match the current filter.</td></tr>`;
     renderAdminPagination("menuPagination", menuPage, totalPages, page => {
         menuPage = page;
         renderMenuTable(allProducts);
     });
+    if (pendingMenuNotificationProductId) {
+        const targetRow = Array.from(tbody.querySelectorAll("tr[data-product-id]"))
+            .find(row => row.dataset.productId === pendingMenuNotificationProductId);
+        pendingMenuNotificationProductId = "";
+        if (targetRow) targetRow.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
 }

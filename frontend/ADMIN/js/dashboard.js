@@ -21,30 +21,48 @@ function getNotificationProductStock(product) {
         const ids = Array.isArray(item.menuProductIds) ? item.menuProductIds.map(String) : [];
         if (item.menuProductId) ids.push(String(item.menuProductId));
         return ids.includes(String(product._id));
-    }).map(item => ({ item, unitsPerProduct: Number(item.unitsPerSale) || 1 }));
+    });
 
-    if (!supplies.length) {
-        return product.stock === undefined || product.stock === null
-            ? 999
-            : Math.max(0, Number(product.stock) || 0);
-    }
+    const directStock = product.stock === undefined || product.stock === null
+        ? null
+        : Math.max(0, Number(product.stock) || 0);
+    const linkedStock = supplies.length
+        ? Math.min(...supplies.map(item =>
+            Math.floor(Math.max(0, Number(item.stock) || 0) / Math.max(0.001, Number(item.unitsPerSale) || 1))
+        ))
+        : null;
 
-    const servings = supplies.map(({ item, unitsPerProduct }) => item
-        ? Math.floor(Math.max(0, Number(item.stock) || 0) / Math.max(0.001, unitsPerProduct || 1))
-        : 0
-    );
-    return Math.max(0, Math.min(...servings));
+    if (directStock === null) return linkedStock ?? 999;
+    if (linkedStock === null) return directStock;
+    return Math.min(directStock, linkedStock);
 }
 
 function isNotificationProductSoldOut(product, stock = getNotificationProductStock(product)) {
     return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
 }
 
+function getMenuProductNotificationStock(product) {
+    return product.stock === undefined || product.stock === null
+        ? String(product.status || "").toLowerCase() === "out of stock" ? 0 : 999
+        : Math.max(0, Number(product.stock) || 0);
+}
+
+function getLowStockInventoryItems() {
+    return (allInventory || []).filter(item =>
+        Number(item.stock ?? 0) <= Number(item.lowStockThreshold ?? item.minStock ?? 10)
+    ).sort((a, b) => Number(a.stock ?? 0) - Number(b.stock ?? 0));
+}
+
 function getLowStockNotificationProducts() {
     return (allProducts || []).filter(product => {
-        const stock = getNotificationProductStock(product);
+        const stock = getMenuProductNotificationStock(product);
         return isNotificationProductSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
-    });
+    }).sort((a, b) =>
+        Number(isNotificationProductSoldOut(b, getMenuProductNotificationStock(b)))
+        - Number(isNotificationProductSoldOut(a, getMenuProductNotificationStock(a)))
+        || getMenuProductNotificationStock(a) - getMenuProductNotificationStock(b)
+        || String(a.name || "").localeCompare(String(b.name || ""))
+    );
 }
 
 function renderAdminPagination(containerId, currentPage, totalPages, onPageChange) {
@@ -55,14 +73,24 @@ function renderAdminPagination(containerId, currentPage, totalPages, onPageChang
         return;
     }
 
-    const buttons = [];
-    for (let page = 1; page <= totalPages; page += 1) {
-        buttons.push(`<button type="button" class="${page === currentPage ? "active" : ""}" data-page="${page}" aria-label="Go to page ${page}">${page}</button>`);
+    const visiblePages = new Set([1, totalPages]);
+    for (let page = Math.max(1, currentPage - 1); page <= Math.min(totalPages, currentPage + 1); page += 1) {
+        visiblePages.add(page);
     }
+    const pageItems = [];
+    let previousPage = 0;
+    [...visiblePages].sort((a, b) => a - b).forEach(page => {
+        if (page - previousPage > 1) {
+            pageItems.push('<span class="pagination-ellipsis" aria-hidden="true">…</span>');
+        }
+        pageItems.push(`<button type="button" class="${page === currentPage ? "active" : ""}" data-page="${page}" aria-label="Go to page ${page}"${page === currentPage ? ' aria-current="page"' : ""}>${page}</button>`);
+        previousPage = page;
+    });
+
     container.innerHTML = `
         <span class="pagination-page-label">Page ${currentPage} of ${totalPages}</span>
         <button type="button" data-page="${currentPage - 1}" ${currentPage === 1 ? "disabled" : ""} aria-label="Previous page"><i class="fas fa-chevron-left"></i></button>
-        ${buttons.join("")}
+        ${pageItems.join("")}
         <button type="button" data-page="${currentPage + 1}" ${currentPage === totalPages ? "disabled" : ""} aria-label="Next page"><i class="fas fa-chevron-right"></i></button>
     `;
     container.querySelectorAll("button:not([disabled])").forEach(button => {
@@ -415,8 +443,38 @@ function closeUpdatesSectionOnEsc(e) {
 function buildNotificationItems() {
     const items = [];
     const ai = window.__aiInsightsData || {};
+    const lowStockProducts = getLowStockNotificationProducts();
+    const lowStockInventory = getLowStockInventoryItems();
+    const lowStockNames = new Set([
+        ...lowStockProducts.map(product => product.name),
+        ...lowStockInventory.map(item => item.productName)
+    ].map(name => String(name || "").trim().toLowerCase()));
 
-    (ai.restock || []).slice(0, 3).forEach(r => {
+    lowStockProducts.forEach(product => {
+        const stock = getMenuProductNotificationStock(product);
+        const soldOut = isNotificationProductSoldOut(product, stock);
+        items.push({
+            icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
+            flagged: true,
+            nav: "menu-view",
+            productId: product._id,
+            title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
+            sub: `${soldOut ? "Out of stock" : `${stock} available`} · threshold ${Number(product.lowStockThreshold ?? 10)} · Select to view and restock`
+        });
+    });
+
+    lowStockInventory.forEach(inventoryItem => {
+        items.push({
+            icon: "fa-boxes-stacked",
+            flagged: true,
+            nav: "inventory-view",
+            inventoryId: inventoryItem._id,
+            title: `Supply low — ${inventoryItem.productName}`,
+            sub: `${Number(inventoryItem.stock ?? 0)} left · threshold ${Number(inventoryItem.lowStockThreshold ?? inventoryItem.minStock ?? 10)} · Select to view and restock`
+        });
+    });
+
+    (ai.restock || []).filter(item => !lowStockNames.has(String(item.name || "").trim().toLowerCase())).slice(0, 3).forEach(r => {
         items.push({
             icon: "fa-boxes-stacked",
             flagged: true,
@@ -446,19 +504,6 @@ function buildNotificationItems() {
         });
     });
 
-    getLowStockNotificationProducts()
-        .forEach(product => {
-            const stock = getNotificationProductStock(product);
-            const soldOut = isNotificationProductSoldOut(product, stock);
-            items.push({
-                icon: "fa-box-open",
-                flagged: true,
-                nav: "menu-view",
-                title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
-                sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
-            });
-        });
-
     (latestWaste || []).slice(0, 2).forEach(waste => {
         items.push({
             icon: "fa-trash-can",
@@ -469,13 +514,17 @@ function buildNotificationItems() {
         });
     });
 
-    (latestOrders || []).slice(0, 3).forEach(order => {
+    [...(latestOrders || [])]
+        .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
+        .slice(0, 3)
+        .forEach(order => {
         items.push({
             icon: "fa-clipboard-check",
             flagged: false,
             nav: "dashboard-view",
+            orderReceiptId: order.receiptId,
             title: `${order.customer} placed an order`,
-            sub: `${order.cashier || "—"} · ${order.receiptId} · ₱${Number(order.total || 0).toFixed(2)}`
+            sub: `${order.cashier || "—"} · ${order.receiptId} · ₱${Number(order.total || 0).toFixed(2)} · ${new Date(order.date).toLocaleString()}`
         });
     });
 
@@ -489,7 +538,12 @@ function renderNotifications() {
     const items = buildNotificationItems();
     panel.innerHTML = items.length
         ? items.map(item => `
-            <button type="button" class="notification-item${item.flagged ? " notification-item-danger" : ""}" data-nav="${item.nav}">
+            <button type="button" class="notification-item${item.flagged ? " notification-item-danger" : ""}"
+                data-nav="${item.nav}"
+                ${item.productId ? `data-menu-product-id="${escapeHtml(item.productId)}"` : ""}
+                ${item.inventoryId ? `data-inventory-id="${escapeHtml(item.inventoryId)}"` : ""}
+                ${item.orderReceiptId ? `data-order-receipt="${escapeHtml(item.orderReceiptId)}"` : ""}
+                aria-label="${escapeHtml(item.title)}">
                 <i class="fas ${item.icon}"></i>
                 <div>
                     <strong>${escapeHtml(item.title)}</strong>
@@ -504,6 +558,20 @@ function renderNotifications() {
             const item = event.target.closest(".notification-item[data-nav]");
             if (!item) return;
             if (typeof closeNotificationDropdown === "function") closeNotificationDropdown();
+            if (item.dataset.menuProductId && typeof prepareMenuProductNotification === "function") {
+                prepareMenuProductNotification(item.dataset.menuProductId);
+            }
+            if (item.dataset.inventoryId && typeof prepareInventoryNotification === "function") {
+                prepareInventoryNotification(item.dataset.inventoryId);
+            }
+            if (item.dataset.orderReceipt) {
+                transactionSearch = item.dataset.orderReceipt;
+                transactionPage = 1;
+                Object.keys(transactionFilters).forEach(key => { transactionFilters[key] = ""; });
+                document.querySelectorAll("[data-tx-filter]").forEach(input => { input.value = ""; });
+                const searchInput = document.getElementById("transactionSearch");
+                if (searchInput) searchInput.value = transactionSearch;
+            }
             const navBtn = document.querySelector(`.nav-btn[data-target="${item.getAttribute("data-nav")}"]`);
             if (navBtn) navBtn.click();
         });
@@ -511,12 +579,7 @@ function renderNotifications() {
 
     const badge = document.getElementById("notificationBadge");
     if (badge) {
-        const ai = window.__aiInsightsData || {};
-        const lowStockCount = getLowStockNotificationProducts().length;
-        const aiCount = (ai.restock || []).length
-            + ((ai.wasteInsights && ai.wasteInsights.items) || []).length
-            + (ai.anomalies || []).length;
-        const count = lowStockCount + aiCount;
+        const count = items.length;
         if (count > 0) {
             badge.textContent = count;
             badge.style.display = "flex";
@@ -1000,6 +1063,13 @@ async function removeWasteEntry(entryId, button) {
     }
 }
 
+function getAdminOrderTotalQuantity(order) {
+    return (order.items || []).reduce(
+        (total, item) => total + (Number(item.quantity) || 0),
+        0
+    );
+}
+
 function renderTransactionTable(orders) {
     const tbody = document.getElementById("transactionBody");
     if (!tbody) return;
@@ -1013,6 +1083,7 @@ function renderTransactionTable(orders) {
             date: dateText,
             receiptId: order.receiptId,
             items: (order.items || []).map(item => item.name).join(", "),
+            totalQuantity: getAdminOrderTotalQuantity(order),
             total: Number(order.total || 0).toFixed(2),
             paymentMethod: order.paymentMethod || "Cash",
             mode: order.mode || "Dine In"
@@ -1038,7 +1109,7 @@ function renderTransactionTable(orders) {
     }
 
     if (!visible.length) {
-        tbody.innerHTML = `<tr><td colspan="9" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
+        tbody.innerHTML = `<tr><td colspan="10" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
                 ? "No transactions match the current filters."
                 : "No transactions yet."
             }</td></tr>`;
@@ -1056,6 +1127,7 @@ function renderTransactionTable(orders) {
             <td>${new Date(order.date).toLocaleString()}</td>
             <td>${escapeHtml(order.receiptId)}${isVoided ? ' <span class="voided-badge">VOIDED</span>' : ""}${isRefunded ? ' <span class="refunded-badge">REFUNDED</span>' : ""}</td>
             <td>${escapeHtml((order.items || []).map(item => item.name).join(", "))}</td>
+            <td>${getAdminOrderTotalQuantity(order)}</td>
             <td>₱${Number(order.total || 0).toFixed(2)}</td>
             <td>${escapeHtml(order.paymentMethod || "Cash")}</td>
             <td>${escapeHtml(order.mode || "Dine In")}</td>
@@ -1077,6 +1149,7 @@ const transactionFilters = {
     date: "",
     receiptId: "",
     items: "",
+    totalQuantity: "",
     total: "",
     paymentMethod: "",
     mode: ""
@@ -1195,6 +1268,7 @@ function printTransaction(order) {
                 ${order.discountType ? `
                 <div><span>Subtotal</span><strong>₱${Number(order.subtotal || order.total || 0).toFixed(2)}</strong></div>
                 <div><span>Senior Discount (20%)</span><strong>−₱${Number(order.discountAmount || 0).toFixed(2)}</strong></div>` : ""}
+                <div><span>Total Quantity</span><strong>${getAdminOrderTotalQuantity(order)}</strong></div>
                 <div><span>Total</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
                 ${String(order.paymentMethod || "").toLowerCase().includes("cash") ? `
                 <div><span>Tendered</span><strong>₱${Number(order.tendered ?? 0).toFixed(2)}</strong></div>
@@ -1245,6 +1319,7 @@ function buildTransactionReceiptDocument(order) {
         Cashier: ${escapeHtml(order.cashier || "—")}<br>
         Status: ${escapeHtml(order.status || "Completed")}</div>
         <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${items}</tbody></table>
+        <p class="right">Total quantity: <strong>${getAdminOrderTotalQuantity(order)}</strong></p>
         <p class="right total">Total: ₱${Number(order.total || 0).toFixed(2)}</p>
         <p>Payment: ${escapeHtml(order.paymentMethod || "Cash")} · ${escapeHtml(order.mode || "Dine In")}</p>
         </body></html>`;
@@ -1320,6 +1395,7 @@ async function sendAdminReceiptToThermalBridge(order, settings) {
         return left + " ".repeat(Math.max(2, 30 - left.length - right.length)) + right;
     });
     const total = ["" ,line];
+    total.push("TOTAL QTY              " + getAdminOrderTotalQuantity(order));
     if (order.discountType) {
         total.push("SUBTOTAL               P" + Number(order.subtotal || order.total || 0).toFixed(2));
         total.push("SENIOR DISC(20%)      -P" + Number(order.discountAmount || 0).toFixed(2));
