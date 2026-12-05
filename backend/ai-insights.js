@@ -96,7 +96,7 @@ function forecastTopItems(soldByItem, daysWithSales) {
  * days left from current stock, alerts for items running out within 3 days
  * or already below their low-stock threshold.
  */
-function computeRestock(soldByItem, wastedByItem, products, inventoryByProduct) {
+function computeRestock(soldByItem, wastedByItem, products, inventoryByProduct, inventory = []) {
     const DAYS = 14;
     const out = [];
     const names = new Set([
@@ -112,9 +112,26 @@ function computeRestock(soldByItem, wastedByItem, products, inventoryByProduct) 
         const dailyRate = consumed / DAYS;
 
         const product = products.find(p => String(p.name || '').trim() === name);
-        const stock = product && product.stock !== undefined
-            ? Number(product.stock)
-            : (inventoryByProduct[name] !== undefined ? Number(inventoryByProduct[name]) : null);
+        const linkedSupplies = product && Array.isArray(inventory)
+            ? inventory.filter(item => {
+                const productIds = Array.isArray(item.menuProductIds)
+                    ? item.menuProductIds.map(String)
+                    : [];
+                if (item.menuProductId) productIds.push(String(item.menuProductId));
+                return productIds.includes(String(product._id));
+            })
+            : [];
+        const linkedStock = linkedSupplies.length
+            ? Math.max(0, Math.min(...linkedSupplies.map(item => {
+                const unitsPerSale = Math.max(0.001, Number(item.unitsPerSale) || 1);
+                return Math.floor(Math.max(0, Number(item.stock) || 0) / unitsPerSale);
+            })))
+            : null;
+        const stock = linkedStock !== null
+            ? linkedStock
+            : product && product.stock !== undefined
+                ? Number(product.stock)
+                : (inventoryByProduct[name] !== undefined ? Number(inventoryByProduct[name]) : null);
         if (stock === null || stock === undefined || Number.isNaN(stock)) return;
 
         const threshold = product && product.lowStockThreshold !== undefined
@@ -330,7 +347,7 @@ function computeInsights({ orders, products, inventory, waste }) {
         if (name) inventoryByProduct[name] = Number(i.stock);
     });
 
-    const restock = computeRestock(soldByItem, wastedByItem, products || [], inventoryByProduct);
+    const restock = computeRestock(soldByItem, wastedByItem, products || [], inventoryByProduct, inventory || []);
     const wasteInsights = computeWasteInsights(soldByItem, wastedByItem, wasteDocs);
     const anomalies = computeAnomalies(completed, products || []);
 

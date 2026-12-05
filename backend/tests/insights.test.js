@@ -123,6 +123,21 @@ describe('computeRestock', () => {
         const products = [{ name: 'Chicken Rice', stock: 100, lowStockThreshold: 10 }];
         expect(computeRestock(sold, {}, products, {})).toEqual([]);
     });
+
+    test('uses linked inventory stock instead of stale negative product stock', () => {
+        const products = [{ _id: 'matcha-id', name: 'MATCHA', stock: -2, lowStockThreshold: 10 }];
+        const inventory = [{
+            menuProductIds: ['matcha-id'],
+            stock: 0,
+            unitsPerSale: 1
+        }];
+
+        const [matcha] = computeRestock({ MATCHA: 70 }, {}, products, {}, inventory);
+
+        expect(matcha.stock).toBe(0);
+        expect(matcha.daysLeft).toBe(0);
+        expect(matcha.suggestedOrder).toBe(35);
+    });
 });
 
 describe('computeWasteInsights', () => {
