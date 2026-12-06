@@ -820,6 +820,41 @@ describe('Inventory batches and receiving', () => {
         expect(received.body.defective.totalCost).toBe(30);
     });
 
+    test('legacy quantity-only receiving defaults expiration and unit cost', async () => {
+        const supply = await createSupply('TestLegacyReceipt');
+        const received = await receiveSupply(supply._id, { quantity: 3 });
+
+        expect(received.status).toBe(200);
+        expect(received.body.stock).toBe(3);
+        expect(received.body.batch.expirationDate).toBeNull();
+        expect(received.body.batch.unitCost).toBe(20);
+    });
+
+    test('inventory creation defaults batch metadata but accepts explicit batch values', async () => {
+        const legacy = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ productName: 'TestLegacyInventory', category: 'Test Supplies', price: 18, stock: 2 });
+        expect(legacy.status).toBe(201);
+        expect(legacy.body.batch.expirationDate).toBeNull();
+        expect(legacy.body.batch.unitCost).toBe(18);
+
+        const tracked = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestTrackedInventory',
+                category: 'Test Supplies',
+                price: 18,
+                stock: 2,
+                expirationDate: '2099-12-31',
+                unitCost: 11.5
+            });
+        expect(tracked.status).toBe(201);
+        expect(tracked.body.batch.expirationDate).toBe('2099-12-31T00:00:00.000Z');
+        expect(tracked.body.batch.unitCost).toBe(11.5);
+    });
+
     test('orders consume the batch with the earliest expiration first', async () => {
         const product = await createProduct('TestBatchCoffee', 100, 10);
         const supply = await createSupply('TestBatchBeans', 0, [product._id]);

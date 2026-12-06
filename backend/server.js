@@ -1231,17 +1231,14 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         );
                     }
                 } else {
-                    const restored = await InventoryItem.findOneAndUpdate(
-                        { _id: reservation.id },
-                        { $inc: { stock: reservation.quantity } },
-                        { returnDocument: 'after' }
-                    );
-                    if (restored && restored.stock > 0) {
-                        await InventoryItem.updateOne(
-                            { _id: reservation.id, stock: { $gt: 0 } },
-                            { $set: { status: 'Available' } }
+                    for (const deduction of reservation.batchDeductions || []) {
+                        await InventoryBatch.updateOne(
+                            { _id: deduction.batchId, itemId: String(reservation.id) },
+                            { $inc: { remainingQuantity: deduction.quantity } }
                         );
                     }
+                    const item = await InventoryItem.findById(reservation.id);
+                    if (item) await refreshInventoryStock(item);
                 }
             }
         };
@@ -1293,10 +1290,12 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         : 1;
                     const needed = quantity * unitsPerSale;
                     if (needed <= 0) continue;
-                    if (['out of stock', 'sold out'].includes(String(supply.status || '').toLowerCase())) {
+                    await refreshInventoryStock(supply);
+                    const available = Number(supply.stock) || 0;
+                    if (available < needed) {
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
-                            available: Number(supply.stock) || 0,
+                            available,
                             requested: needed
                         });
                         break;
@@ -1309,16 +1308,27 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         const current = await InventoryItem.findById(supply._id).select('stock');
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
-                            available: Number(current && current.stock) || 0,
+                            available: Math.min(available, Number(current && current.stock) || 0),
                             requested: needed
                         });
                         break;
                     }
-                    reservations.push({ kind: 'inventory', id: supply._id, quantity: needed });
-                    await InventoryItem.updateOne(
-                        { _id: supply._id, stock: { $lte: 0 } },
-                        { $set: { status: 'Sold Out' } }
-                    );
+                    const consumed = await consumeInventoryBatches(supply, needed);
+                    if (!consumed) {
+                        await InventoryItem.updateOne({ _id: supply._id }, { $inc: { stock: needed } });
+                        shortages.push({
+                            name: `${name} (needs ${supply.productName})`,
+                            available: 0,
+                            requested: needed
+                        });
+                        break;
+                    }
+                    reservations.push({
+                        kind: 'inventory',
+                        id: supply._id,
+                        quantity: needed,
+                        batchDeductions: consumed.deductions
+                    });
                 }
                 if (shortages.length) break;
             }
@@ -2000,6 +2010,72 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             updated.menuProductId
         ]);
         res.json({ ...updated.toObject(), batch, defective, received });
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.post('/api/inventory/:id/loss', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid inventory id' });
+        const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
+        if (!item) return res.status(404).json({ error: 'Inventory item not found' });
+        const body = req.body || {};
+        const quantity = Number(body.quantity);
+        const classification = String(body.classification || '').trim();
+        const stageDetected = String(body.stageDetected || 'In Storage').trim();
+        const allowedClassifications = [
+            'Expired',
+            'Spoiled / Contaminated',
+            'Defective / Damaged on Delivery',
+            'Spillage / Preparation Waste'
+        ];
+        if (!Number.isFinite(quantity) || quantity <= 0) {
+            return res.status(400).json({ error: 'Quantity affected must be above zero.' });
+        }
+        if (!allowedClassifications.includes(classification)) {
+            return res.status(400).json({ error: 'Select a valid stock condition.' });
+        }
+        if (!['Upon Delivery', 'In Storage'].includes(stageDetected)) {
+            return res.status(400).json({ error: 'Select when the condition was detected.' });
+        }
+        if (body.batchId && !isValidObjectId(body.batchId)) {
+            return res.status(400).json({ error: 'Invalid batch id.' });
+        }
+        const selectedBatch = body.batchId
+            ? await InventoryBatch.findOne({ _id: body.batchId, itemId: String(item._id) })
+            : null;
+        if (body.batchId && !selectedBatch) {
+            return res.status(404).json({ error: 'Batch not found for this item.' });
+        }
+        if (classification === 'Expired' && selectedBatch && (!selectedBatch.expirationDate || isBatchUsable(selectedBatch))) {
+            return res.status(400).json({ error: 'Select a batch that is past its expiration date.' });
+        }
+        const consumed = await consumeInventoryBatches(item, quantity, {
+            batchId: body.batchId,
+            expiredOnly: classification === 'Expired' && !body.batchId
+        });
+        if (!consumed) return res.status(409).json({ error: 'Quantity exceeds the selected batch stock.' });
+        const unitCost = Number((consumed.lossValue / quantity).toFixed(2));
+        const record = await WasteItem.create({
+            productName: item.productName,
+            category: item.category,
+            cashier: req.user.username,
+            quantity,
+            price: unitCost,
+            totalCost: consumed.lossValue,
+            reason: classification,
+            note: String(body.remarks || '').trim().slice(0, 300),
+            classification,
+            stageDetected,
+            batchId: String(body.batchId || (consumed.batches[0] && consumed.batches[0]._id) || ''),
+            supplierReturn: classification === 'Defective / Damaged on Delivery',
+            date: new Date()
+        });
+        writeLog('inventory.loss', req.user.username, String(record._id),
+            `Adjusted "${item.productName}" -${quantity} (${classification}, ${stageDetected}; loss ₱${consumed.lossValue.toFixed(2)})`);
+        await syncProductsFromInventory([
+            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []), item.menuProductId
+        ]);
+        res.status(201).json({ record, item: await InventoryItem.findOne(idMatchFilter(req.params.id)) });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
