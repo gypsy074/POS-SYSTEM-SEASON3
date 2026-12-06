@@ -784,6 +784,122 @@ describe('Waste & stock', () => {
     });
 });
 
+describe('Inventory batches and receiving', () => {
+    async function createSupply(name, stock = 0, menuProductIds = []) {
+        const response = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ productName: name, category: 'Test Supplies', price: 20, stock, menuProductIds });
+        expect(response.status).toBe(201);
+        return response.body;
+    }
+
+    async function receiveSupply(id, payload) {
+        return request(app)
+            .post(`/api/inventory/${id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send(payload);
+    }
+
+    test('receiving separates usable stock from delivery defects and logs supplier return', async () => {
+        const supply = await createSupply('TestReceivingMilk');
+        const received = await receiveSupply(supply._id, {
+            goodQuantity: 8,
+            defectiveQuantity: 2,
+            expirationDate: '2099-12-31',
+            unitCost: 15,
+            remarks: 'Two cartons leaked'
+        });
+
+        expect(received.status).toBe(200);
+        expect(received.body.stock).toBe(8);
+        expect(received.body.batch.initialQuantity).toBe(8);
+        expect(received.body.defective.classification).toBe('Defective / Damaged on Delivery');
+        expect(received.body.defective.stageDetected).toBe('Upon Delivery');
+        expect(received.body.defective.supplierReturn).toBe(true);
+        expect(received.body.defective.totalCost).toBe(30);
+    });
+
+    test('orders consume the batch with the earliest expiration first', async () => {
+        const product = await createProduct('TestBatchCoffee', 100, 10);
+        const supply = await createSupply('TestBatchBeans', 0, [product._id]);
+        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2099-12-10', unitCost: 10 });
+        await receiveSupply(supply._id, { goodQuantity: 4, expirationDate: '2099-12-20', unitCost: 12 });
+
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: product.name, quantity: 3, price: product.price }], total: 300 });
+        expect(order.status).toBe(201);
+
+        const inventory = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const savedSupply = inventory.body.find(item => item._id === supply._id);
+        expect(savedSupply.stock).toBe(3);
+        expect(savedSupply.batches.map(batch => batch.remainingQuantity)).toEqual([0, 3]);
+    });
+
+    test('expired batches are not available to POS orders', async () => {
+        const product = await createProduct('TestExpiredCoffee', 100, 10);
+        const supply = await createSupply('TestExpiredBeans', 0, [product._id]);
+        await receiveSupply(supply._id, { goodQuantity: 4, expirationDate: '2020-01-01', unitCost: 9 });
+
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: product.name, quantity: 1, price: product.price }], total: 100 });
+        expect(order.status).toBe(409);
+
+        const inventory = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const savedSupply = inventory.body.find(item => item._id === supply._id);
+        expect(savedSupply.stock).toBe(0);
+        expect(savedSupply.batches[0].remainingQuantity).toBe(4);
+    });
+
+    test('loss adjustment deducts batch quantity and records the classified cost', async () => {
+        const supply = await createSupply('TestSpoiledCream');
+        await receiveSupply(supply._id, { goodQuantity: 5, expirationDate: '2099-12-31', unitCost: 7.5 });
+
+        const inventory = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const batchId = inventory.body.find(item => item._id === supply._id).batches[0]._id;
+        const loss = await request(app)
+            .post(`/api/inventory/${supply._id}/loss`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                batchId,
+                quantity: 2,
+                classification: 'Spoiled / Contaminated',
+                stageDetected: 'In Storage',
+                remarks: 'Curdled before printed date'
+            });
+
+        expect(loss.status).toBe(201);
+        expect(loss.body.record.classification).toBe('Spoiled / Contaminated');
+        expect(loss.body.record.stageDetected).toBe('In Storage');
+        expect(loss.body.record.totalCost).toBe(15);
+        expect(loss.body.item.stock).toBe(3);
+    });
+
+    test('expired loss without a selected batch consumes only expired lots', async () => {
+        const supply = await createSupply('TestExpiredLoss');
+        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2020-01-01', unitCost: 4 });
+        await receiveSupply(supply._id, { goodQuantity: 3, expirationDate: '2099-12-31', unitCost: 6 });
+
+        const loss = await request(app)
+            .post(`/api/inventory/${supply._id}/loss`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 2, classification: 'Expired', stageDetected: 'In Storage' });
+        expect(loss.status).toBe(201);
+        expect(loss.body.record.totalCost).toBe(8);
+        expect(loss.body.item.stock).toBe(3);
+    });
+});
+
 describe('Order void', () => {
     test('cashier cannot void another cashier order even with manager authorization', async () => {
         const otherLogin = await login('othercashier', 'Cafe Crew!Table 27');

@@ -518,15 +518,15 @@ function buildNotificationItems() {
         .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
         .slice(0, 3)
         .forEach(order => {
-        items.push({
-            icon: "fa-clipboard-check",
-            flagged: false,
-            nav: "dashboard-view",
-            orderReceiptId: order.receiptId,
-            title: `${order.customer} placed an order`,
-            sub: `${order.cashier || "—"} · ${order.receiptId} · ₱${Number(order.total || 0).toFixed(2)} · ${new Date(order.date).toLocaleString()}`
+            items.push({
+                icon: "fa-clipboard-check",
+                flagged: false,
+                nav: "dashboard-view",
+                orderReceiptId: order.receiptId,
+                title: `${order.customer} placed an order`,
+                sub: `${order.cashier || "—"} · ${order.receiptId} · ₱${Number(order.total || 0).toFixed(2)} · ${new Date(order.date).toLocaleString()}`
+            });
         });
-    });
 
     return items;
 }
@@ -980,11 +980,11 @@ function renderWasteTable() {
     if (!waste.length) {
         tbody.innerHTML = `
             <tr>
-                <td colspan="8" style="text-align:center; color:#888; padding:22px;">
+                <td colspan="11" style="text-align:center; color:#888; padding:22px;">
                     No food waste logged${latestWaste && latestWaste.length ? " in this date range" : ""}. Everything looks great!
                 </td>
             </tr>`;
-        renderAdminPagination("wastePagination", 1, 1, () => {});
+        renderAdminPagination("wastePagination", 1, 1, () => { });
         return;
     }
 
@@ -999,6 +999,9 @@ function renderWasteTable() {
             <td>₱${Number(entry.price || 0).toFixed(2)}</td>
             <td>₱${Number(entry.totalCost || 0).toFixed(2)}</td>
             <td>${escapeHtml(entry.reason || "Other")}</td>
+            <td>${escapeHtml(entry.classification || "Spillage / Preparation Waste")}</td>
+            <td>${escapeHtml(entry.stageDetected || "During Preparation")}</td>
+            <td>${entry.supplierReturn ? "For Supplier Return/Replacement" : "—"}</td>
             <td>${new Date(entry.date).toLocaleString()}</td>
             <td>
                 <button type="button" class="btn-pill resolve-btn" data-waste-id="${entry._id}">Remove</button>
@@ -1110,8 +1113,8 @@ function renderTransactionTable(orders) {
 
     if (!visible.length) {
         tbody.innerHTML = `<tr><td colspan="10" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
-                ? "No transactions match the current filters."
-                : "No transactions yet."
+            ? "No transactions match the current filters."
+            : "No transactions yet."
             }</td></tr>`;
         renderTransactionPagination(totalPages);
         return;
@@ -1394,7 +1397,7 @@ async function sendAdminReceiptToThermalBridge(order, settings) {
         const right = quantity + "x  P" + amount;
         return left + " ".repeat(Math.max(2, 30 - left.length - right.length)) + right;
     });
-    const total = ["" ,line];
+    const total = ["", line];
     total.push("TOTAL QTY              " + getAdminOrderTotalQuantity(order));
     if (order.discountType) {
         total.push("SUBTOTAL               P" + Number(order.subtotal || order.total || 0).toFixed(2));
@@ -1920,8 +1923,8 @@ function setupSalesFilterTabs() {
 
     const setupDropdownSet = (prefix, filters, refresh) => {
         const month = document.getElementById(`${prefix}MonthFilter`);
-        const day   = document.getElementById(`${prefix}DayFilter`);
-        const year  = document.getElementById(`${prefix}YearFilter`);
+        const day = document.getElementById(`${prefix}DayFilter`);
+        const year = document.getElementById(`${prefix}YearFilter`);
         if (!month || !day || !year) return;
 
         // 1. Static Months List
@@ -1936,7 +1939,7 @@ function setupSalesFilterTabs() {
         // 3. Static Days List (1 to 31)
         const populateDays = () => {
             const selectedMonth = Number(month.value);
-            const selectedYear  = Number(year.value) || currentYear;
+            const selectedYear = Number(year.value) || currentYear;
             const maxDays = selectedMonth ? new Date(selectedYear, selectedMonth, 0).getDate() : 31;
 
             const currentSelectedDay = Number(day.value);
@@ -1956,9 +1959,9 @@ function setupSalesFilterTabs() {
         };
 
         month.value = filters.months ? filters.months[0] || "" : (filters.month || "");
-        year.value  = filters.years  ? filters.years[0]  || "" : (filters.year  || "");
+        year.value = filters.years ? filters.years[0] || "" : (filters.year || "");
         populateDays();
-        day.value   = filters.days   ? filters.days[0]   || "" : (filters.day   || "");
+        day.value = filters.days ? filters.days[0] || "" : (filters.day || "");
 
         month.addEventListener("change", () => {
             filters.month = month.value;

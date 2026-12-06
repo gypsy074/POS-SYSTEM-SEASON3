@@ -1,4 +1,4 @@
-const CACHE_NAME = "season3-pwa-v14";
+const CACHE_NAME = "season3-pwa-v15";
 const APP_SHELL = [
     "/",
     "/login.html",

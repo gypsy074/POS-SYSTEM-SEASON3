@@ -260,6 +260,19 @@ const inventorySchema = new mongoose.Schema({
 });
 const InventoryItem = mongoose.model('InventoryItem', inventorySchema);
 
+const inventoryBatchSchema = new mongoose.Schema({
+    itemId: { type: String, required: true, index: true },
+    classification: { type: String, enum: ['Good / Usable Stock'], default: 'Good / Usable Stock' },
+    purchaseDate: { type: Date, default: Date.now },
+    expirationDate: { type: Date, default: null },
+    initialQuantity: { type: Number, required: true, min: 0 },
+    remainingQuantity: { type: Number, required: true, min: 0 },
+    unitCost: { type: Number, default: 0, min: 0 },
+    remarks: { type: String, default: '', trim: true }
+});
+inventoryBatchSchema.index({ itemId: 1, expirationDate: 1 });
+const InventoryBatch = mongoose.model('InventoryBatch', inventoryBatchSchema);
+
 // --- Food Waste Schema Configuration ---
 const wasteSchema = new mongoose.Schema({
     productName: { type: String, required: true, trim: true },
@@ -451,6 +464,117 @@ async function syncProductsFromInventory(productIds) {
             }
         });
     }
+}
+
+function inventoryDayStart(value = new Date()) {
+    const date = new Date(value);
+    date.setHours(0, 0, 0, 0);
+    return date;
+}
+
+function isBatchUsable(batch, today = inventoryDayStart()) {
+    return !batch.expirationDate || new Date(batch.expirationDate) >= today;
+}
+
+function sortInventoryBatches(batches) {
+    return batches.sort((a, b) => {
+        if (!a.expirationDate && !b.expirationDate) return new Date(a.purchaseDate) - new Date(b.purchaseDate);
+        if (!a.expirationDate) return 1;
+        if (!b.expirationDate) return -1;
+        return new Date(a.expirationDate) - new Date(b.expirationDate);
+    });
+}
+
+async function ensureInventoryBatchCoverage(item) {
+    let batches = await InventoryBatch.find({ itemId: String(item._id) });
+    if (!batches.length && Number(item.stock) > 0) {
+        await InventoryBatch.create({
+            itemId: String(item._id),
+            initialQuantity: Number(item.stock),
+            remainingQuantity: Number(item.stock),
+            unitCost: Number(item.price) || 0,
+            expirationDate: null,
+            remarks: 'Opening balance'
+        });
+        batches = await InventoryBatch.find({ itemId: String(item._id) });
+    }
+    return batches;
+}
+
+async function usableInventoryQuantity(item) {
+    const batches = await ensureInventoryBatchCoverage(item);
+    if (!batches.length) return Math.max(0, Number(item.stock) || 0);
+    return batches.reduce((total, batch) => total + (isBatchUsable(batch) ? Number(batch.remainingQuantity) || 0 : 0), 0);
+}
+
+async function refreshInventoryStock(item) {
+    item.stock = await usableInventoryQuantity(item);
+    item.status = item.stock > 0 ? 'Available' : 'Sold Out';
+    await item.save();
+    return item;
+}
+
+async function createInventoryBatch(item, options = {}) {
+    const quantity = Number(options.quantity);
+    const rawUnitCost = options.unitCost;
+    const unitCost = rawUnitCost === undefined || rawUnitCost === null || rawUnitCost === ''
+        ? Math.max(0, Number(item.price) || 0)
+        : Number(rawUnitCost);
+    const expirationDate = options.expirationDate === undefined || options.expirationDate === null || options.expirationDate === ''
+        ? null
+        : new Date(options.expirationDate);
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Batch quantity must be above zero.');
+    if (!Number.isFinite(unitCost) || unitCost < 0) throw new Error('Unit cost must be zero or greater.');
+    if (expirationDate && Number.isNaN(expirationDate.getTime())) throw new Error('Expiration date is invalid.');
+
+    const batch = await InventoryBatch.create({
+        itemId: String(item._id),
+        purchaseDate: options.purchaseDate ? new Date(options.purchaseDate) : new Date(),
+        expirationDate,
+        initialQuantity: quantity,
+        remainingQuantity: quantity,
+        unitCost,
+        remarks: String(options.remarks || '').trim().slice(0, 300)
+    });
+    await refreshInventoryStock(item);
+    return batch;
+}
+
+async function consumeInventoryBatches(item, quantity, options = {}) {
+    let batches = await ensureInventoryBatchCoverage(item);
+    const today = inventoryDayStart();
+    batches = batches.filter(batch => Number(batch.remainingQuantity) > 0 &&
+        (options.batchId
+            ? String(batch._id) === String(options.batchId)
+            : options.expiredOnly
+                ? Boolean(batch.expirationDate) && !isBatchUsable(batch, today)
+                : options.includeExpired || isBatchUsable(batch, today)));
+    sortInventoryBatches(batches);
+    if (batches.reduce((sum, batch) => sum + Number(batch.remainingQuantity || 0), 0) < quantity) return null;
+
+    let remaining = quantity;
+    let lossValue = 0;
+    const deductions = [];
+    for (const batch of batches) {
+        if (remaining <= 0) break;
+        const taken = Math.min(remaining, Number(batch.remainingQuantity));
+        const updated = await InventoryBatch.findOneAndUpdate(
+            { _id: batch._id, remainingQuantity: { $gte: taken } },
+            { $inc: { remainingQuantity: -taken } },
+            { returnDocument: 'after' }
+        );
+        if (!updated) {
+            for (const deduction of deductions) {
+                await InventoryBatch.updateOne({ _id: deduction.batchId }, { $inc: { remainingQuantity: deduction.quantity } });
+            }
+            return null;
+        }
+        remaining -= taken;
+        lossValue += taken * Number(batch.unitCost || 0);
+        deductions.push({ batchId: String(batch._id), quantity: taken });
+    }
+    await refreshInventoryStock(item);
+    return { batches, deductions, lossValue: Number(lossValue.toFixed(2)) };
 }
 
 async function shiftLinkedSupplies(productName, quantity, sign) {
@@ -1141,11 +1265,13 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                 });
                 if (!supplies.length) {
                     const reserved = await Product.updateOne(
-                        { $and: [
-                            idMatchFilter(productId),
-                            { stock: { $gte: quantity } },
-                            { status: { $nin: ['Out of Stock', 'Sold Out'] } }
-                        ] },
+                        {
+                            $and: [
+                                idMatchFilter(productId),
+                                { stock: { $gte: quantity } },
+                                { status: { $nin: ['Out of Stock', 'Sold Out'] } }
+                            ]
+                        },
                         { $inc: { stock: -quantity } }
                     );
                     if (!reserved.modifiedCount) {
@@ -1694,7 +1820,15 @@ app.delete('/api/users/:id', authRequired(['Admin']), async (req, res) => {
 // Cashiers need the read-only supply ledger to compute menu availability;
 // writes remain restricted to admins below.
 app.get('/api/inventory', authRequired(), async (req, res) => {
-    try { res.json(await InventoryItem.find({})); } catch (err) { res.status(500).json({ error: err.message }); }
+    try {
+        const items = await InventoryItem.find({});
+        const result = await Promise.all(items.map(async item => {
+            await refreshInventoryStock(item);
+            const batches = sortInventoryBatches(await InventoryBatch.find({ itemId: String(item._id) }));
+            return { ...item.toObject(), batches };
+        }));
+        res.json(result);
+    } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) => {
@@ -1711,14 +1845,29 @@ app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) 
         if (!payload.productName || !Number.isFinite(payload.price) || !Number.isFinite(payload.stock)) {
             return res.status(400).json({ error: 'Product name, category, price, and stock are required.' });
         }
+        const expirationDate = input.expirationDate === undefined || input.expirationDate === null || input.expirationDate === ''
+            ? null
+            : new Date(input.expirationDate);
+        const rawUnitCost = input.unitCost;
+        const unitCost = rawUnitCost === undefined || rawUnitCost === null || rawUnitCost === ''
+            ? payload.price
+            : Number(rawUnitCost);
+        if (expirationDate && Number.isNaN(expirationDate.getTime())) {
+            return res.status(400).json({ error: 'Expiration date is invalid.' });
+        }
+        if (!Number.isFinite(unitCost) || unitCost < 0) {
+            return res.status(400).json({ error: 'Unit cost must be zero or greater.' });
+        }
         if (input.status === undefined) {
             payload.status = payload.stock > 0 ? 'Available' : 'Sold Out';
         }
         const saved = await new InventoryItem(payload).save();
+        let batch = null;
         if (saved.stock > 0) {
-            await createInventoryBatch(saved, {
+            batch = await createInventoryBatch(saved, {
                 quantity: saved.stock,
-                unitCost: saved.price,
+                unitCost,
+                expirationDate,
                 remarks: 'Opening balance'
             });
         }
@@ -1726,7 +1875,7 @@ app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) 
         writeLog('inventory.create', req.user.username, String(saved._id),
             `Added inventory "${saved.productName}" × ${saved.stock}` +
             (saved.menuProductId ? ' (linked to menu product)' : ''));
-        res.status(201).json(saved);
+        res.status(201).json({ ...saved.toObject(), batch });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -1806,7 +1955,13 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
         if (body.expirationDate && Number.isNaN(new Date(body.expirationDate).getTime())) {
             return res.status(400).json({ error: 'Expiration date is invalid.' });
         }
-        const unitCost = Math.max(0, Number(body.unitCost ?? item.price) || 0);
+        const rawUnitCost = body.unitCost;
+        const unitCost = rawUnitCost === undefined || rawUnitCost === null || rawUnitCost === ''
+            ? Math.max(0, Number(item.price) || 0)
+            : Number(rawUnitCost);
+        if (!Number.isFinite(unitCost) || unitCost < 0) {
+            return res.status(400).json({ error: 'Unit cost must be zero or greater.' });
+        }
         const remarks = String(body.remarks || body.reason || '').trim().slice(0, 300);
         let batch = null;
         if (goodQuantity > 0) {
@@ -1844,7 +1999,7 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             ...(Array.isArray(updated.menuProductIds) ? updated.menuProductIds : []),
             updated.menuProductId
         ]);
-        res.json(updated);
+        res.json({ ...updated.toObject(), batch, defective, received });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
