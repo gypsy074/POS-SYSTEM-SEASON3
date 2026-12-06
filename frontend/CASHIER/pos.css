@@ -761,6 +761,7 @@ body.banner-visible .app-container {
 .notification-item > div {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .notification-item strong {
@@ -771,6 +772,7 @@ body.banner-visible .app-container {
 .notification-item span {
   font-size: 0.75rem;
   color: #777;
+  overflow-wrap: anywhere;
 }
 
 .notification-item-warning > i {
@@ -781,6 +783,21 @@ body.banner-visible .app-container {
 }
 .notification-item-success > i {
   color: #2e7d32;
+}
+
+button.notification-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.notification-item:focus-visible {
+  outline: 2px solid var(--accent-brown);
+  outline-offset: -2px;
 }
 
 .user-badge {
@@ -4356,10 +4373,32 @@ body.dark .pos-modal-summary {
 }
 
 .qty-number {
-  min-width: 16px;
+  width: 34px;
+  min-width: 24px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 5px;
+  outline: 0;
+  background: transparent;
+  color: inherit;
   text-align: center;
   font-size: 0.82rem !important;
   font-weight: 400;
+}
+
+.qty-number:focus {
+  background: rgba(107, 79, 59, 0.12);
+  box-shadow: 0 0 0 1px var(--accent-brown);
+}
+
+.qty-number::-webkit-inner-spin-button,
+.qty-number::-webkit-outer-spin-button {
+  margin: 0;
+  appearance: none;
+}
+
+.qty-number {
+  appearance: textfield;
 }
 
 .cart-row .remove-item-btn {
@@ -4526,5 +4565,5 @@ body.dark .pos-modal-summary {
   }
 }
 .manager-override-modal {
-  z-index: 1100;
+  z-index: 11010;
 }

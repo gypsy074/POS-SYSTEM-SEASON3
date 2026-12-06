@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS">
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png">
     <link rel="stylesheet" href="/js/pwa.css?v=5">
-    <link rel="stylesheet" href="admin.css?v=41">
+    <link rel="stylesheet" href="admin.css?v=45">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
 </head>
@@ -56,7 +56,8 @@
                         <button class="icon-circle white-btn" type="button" id="refreshAdminBtn"
                             title="Refresh current view"><i class="fas fa-rotate-right"></i></button>
                         <button class="icon-circle white-btn" type="button" id="notificationsBtn"
-                            title="Notifications">
+                            title="Notifications" aria-label="Notifications" aria-controls="notificationDropdown"
+                            aria-expanded="false">
                             <i class="fas fa-bell"></i>
                             <span class="notification-badge" id="notificationBadge" style="display: none;">0</span>
                         </button>
@@ -157,6 +158,7 @@
                                         <th>Date</th>
                                         <th>Receipt Number</th>
                                         <th>Items</th>
+                                        <th>Total Qty</th>
                                         <th>Total</th>
                                         <th>Payment</th>
                                         <th>Order Type</th>
@@ -168,6 +170,7 @@
                                         <th><input type="search" data-tx-filter="date" placeholder="Filter date/time" aria-label="Filter date and time"></th>
                                         <th><input type="search" data-tx-filter="receiptId" placeholder="Filter receipt" aria-label="Filter receipt number"></th>
                                         <th><input type="search" data-tx-filter="items" placeholder="Filter item" aria-label="Filter items"></th>
+                                        <th><input type="search" data-tx-filter="totalQuantity" placeholder="Filter quantity" aria-label="Filter total item quantity"></th>
                                         <th><input type="search" data-tx-filter="total" placeholder="Filter total" aria-label="Filter total"></th>
                                         <th><input type="search" data-tx-filter="paymentMethod" placeholder="Filter payment" aria-label="Filter payment method"></th>
                                         <th><input type="search" data-tx-filter="mode" placeholder="Filter type" aria-label="Filter order type"></th>
@@ -208,7 +211,8 @@
                                         </button>
                                         <div class="filter-dropdown-menu" role="menu"></div>
                                     </div>
-                                    <button type="button" class="tab all-sales-filter" data-filter="all">All</button>
+                                    <button type="button" class="tab all-sales-filter active" data-filter="all"
+                                        aria-pressed="true">All</button>
                                     <button type="button" class="csv-export-btn" id="exportCsvBtn"
                                         title="Export sales as CSV"><i class="fas fa-download"></i> Export</button>
                                 </div>
@@ -282,8 +286,16 @@
                             <div class="input-group">
                                 <label>Password</label>
                                 <div class="password-wrap">
-                                    <input type="password" id="passwordInput">
+                                    <input type="password" id="passwordInput" minlength="8" aria-describedby="passwordPolicyHint userPasswordStrength">
                                     <button type="button" class="password-toggle" aria-label="Show password"><i class="fa-solid fa-eye"></i></button>
+                                </div>
+                                <small id="passwordPolicyHint">At least 8 characters, up to 72 UTF-8 bytes. Spaces are allowed; avoid common passwords, your username, and the cafe name.</small>
+                                <div class="password-strength" id="userPasswordStrength" aria-live="polite" aria-atomic="true" hidden>
+                                    <div class="password-strength__summary">Strength <strong class="password-strength__label" data-strength-label></strong></div>
+                                    <div class="password-strength__track" aria-hidden="true">
+                                        <span data-strength-segment></span><span data-strength-segment></span><span data-strength-segment></span>
+                                    </div>
+                                    <small class="password-strength__message" data-strength-message></small>
                                 </div>
                             </div>
                             <div class="input-group">
@@ -332,6 +344,12 @@
                         <select id="menuTableCategoryFilter" class="inv-filter-select" aria-label="Filter menu items by category">
                             <option value="">All Categories</option>
                         </select>
+                        <select id="menuTableAvailabilityFilter" class="inv-filter-select" aria-label="Filter menu items by availability">
+                            <option value="">All Availability</option>
+                            <option value="available">Available</option>
+                            <option value="low-stock">Low Stock</option>
+                            <option value="out-of-stock">Out of Stock</option>
+                        </select>
                         <button type="button" class="btn-main" id="openAddMenuModalBtn" style="margin-left: auto; display: inline-flex; align-items: center; gap: 8px;">
                             <i class="fas fa-plus"></i> Add Menu Item
                         </button>
@@ -346,6 +364,7 @@
                                     <th>Stock</th>
                                     <th>Status</th>
                                     <th>Date Added</th>
+                                    <th>Actions</th>
                                 </tr>
                             </thead>
                             <tbody id="menuItemsTableBody"></tbody>
@@ -668,9 +687,15 @@
                     <section class="transactions-section">
                         <div class="section-header">
                             <i class="fas fa-clipboard-list"></i> System Activity
-                            <div class="audit-filter-group" style="display: flex; gap: 10px; align-items: center; margin-left: auto;">
-                                <input type="date" id="auditFrom" class="audit-date-filter" title="From date">
-                                <input type="date" id="auditTo" class="audit-date-filter" title="To date">
+                            <div class="audit-filter-group">
+                                <label class="audit-date-field">
+                                    <span>Start date</span>
+                                    <input type="date" id="auditFrom" class="audit-date-filter">
+                                </label>
+                                <label class="audit-date-field">
+                                    <span>End date</span>
+                                    <input type="date" id="auditTo" class="audit-date-filter">
+                                </label>
                                 <button type="button" class="csv-export-btn" id="exportAuditCsvBtn"
                                     title="Export audit log as an Excel workbook"><i class="fas fa-file-excel"></i> Export Excel</button>
                             </div>
@@ -735,7 +760,7 @@
                                     <i class="fas fa-save"></i> Save
                                 </button>
                                 <button type="button" class="action-btn action-btn-secondary" id="testAlertEmailBtn">
-                                    <i class="fas fa-paper-plane"></i> Send test email
+                                    <i class="fas fa-paper-plane"></i> Send summary preview
                                 </button>
                             </div>
                         </div>
@@ -767,23 +792,24 @@
 
     <!-- Reusable Components -->
     <script src="js/sidebar.js?v=29"></script>
-    <script src="js/header.js?v=41"></script>
+    <script src="js/header.js?v=42"></script>
 
     <!-- Feature Modules -->
-    <script src="js/dashboard.js?v=49"></script>
+    <script src="js/dashboard.js?v=53"></script>
     <script src="js/insights.js?v=42"></script>
-    <script src="js/menu.js?v=44"></script>
-    <script src="js/users.js?v=42"></script>
-    <script src="js/inventory.js?v=45"></script>
+    <script src="js/menu.js?v=45"></script>
+    <script src="../js/passwordPolicy.js?v=4"></script>
+    <script src="js/users.js?v=45"></script>
+    <script src="js/inventory.js?v=46"></script>
     <script src="js/restock.js?v=3"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=1"></script>
     <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <!-- Main Entry Point (runs last) -->
-    <script src="admin.js?v=45"></script>
+    <script src="admin.js?v=46"></script>
 
     <!-- Shared account/session panel -->
-    <script src="js/account.js?v=40"></script>
+    <script src="js/account.js?v=44"></script>
     <script src="/js/pwa.js?v=2"></script>
 </body>
 

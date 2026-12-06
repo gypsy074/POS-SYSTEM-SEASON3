@@ -118,6 +118,8 @@ function openNotificationDropdown() {
     }
     dropdown.classList.remove("closing");
     dropdown.classList.add("show");
+    const button = document.getElementById("notificationsBtn");
+    if (button) button.setAttribute("aria-expanded", "true");
 }
 
 function closeNotificationDropdown() {
@@ -128,6 +130,8 @@ function closeNotificationDropdown() {
         notifCloseTimer = null;
     }
     dropdown.classList.add("closing");
+    const button = document.getElementById("notificationsBtn");
+    if (button) button.setAttribute("aria-expanded", "false");
     notifCloseTimer = setTimeout(() => {
         notifCloseTimer = null;
         dropdown.classList.remove("closing", "show");

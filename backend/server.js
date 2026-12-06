@@ -14,6 +14,7 @@ const dns = require('dns');
 const helmet = require('helmet');
 const compression = require('compression');
 const rateLimit = require('express-rate-limit');
+const { validatePassword } = require('./password-policy');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 // Prefer IPv4 — Atlas `mongodb+srv` lookups can hang on Windows Node when
@@ -154,6 +155,7 @@ mongoose.connect(mongoUri, {
 
 // --- Order System Schema Configuration ---
 const orderItemSchema = new mongoose.Schema({
+    productId: { type: String, default: "", trim: true },
     name: { type: String, required: true, trim: true },
     category: { type: String, default: "", trim: true },
     quantity: { type: Number, required: true, min: 1, default: 1 },
@@ -173,6 +175,7 @@ const orderSchema = new mongoose.Schema({
     voidReason: { type: String, default: "" },
     refundedBy: { type: String, default: "" },
     refundedAt: { type: Date, default: null },
+    refundReason: { type: String, default: "", trim: true },
     referenceNo: { type: String, default: "", trim: true },
     date: { type: Date, default: Date.now },
     receiptId: { type: String, default: () => String(Date.now()).slice(-8) },
@@ -256,18 +259,6 @@ const inventorySchema = new mongoose.Schema({
     date: { type: String, default: () => new Date().toLocaleDateString() }
 });
 const InventoryItem = mongoose.model('InventoryItem', inventorySchema);
-
-const inventoryBatchSchema = new mongoose.Schema({
-    itemId: { type: mongoose.Schema.Types.ObjectId, ref: 'InventoryItem', required: true, index: true },
-    purchaseDate: { type: Date, default: Date.now },
-    expirationDate: { type: Date, default: null },
-    initialQuantity: { type: Number, required: true, min: 0 },
-    remainingQuantity: { type: Number, required: true, min: 0 },
-    unitCost: { type: Number, default: 0, min: 0 },
-    remarks: { type: String, default: '', trim: true }
-});
-inventoryBatchSchema.index({ itemId: 1, expirationDate: 1 });
-const InventoryBatch = mongoose.model('InventoryBatch', inventoryBatchSchema);
 
 // --- Food Waste Schema Configuration ---
 const wasteSchema = new mongoose.Schema({
@@ -462,94 +453,15 @@ async function syncProductsFromInventory(productIds) {
     }
 }
 
-function inventoryDayStart(value = new Date()) {
-    const date = new Date(value);
-    date.setHours(0, 0, 0, 0);
-    return date;
-}
-
-function isBatchUsable(batch, today = inventoryDayStart()) {
-    return !batch.expirationDate || new Date(batch.expirationDate) >= today;
-}
-
-async function ensureInventoryBatchCoverage(item) {
-    let batches = await InventoryBatch.find({ itemId: item._id });
-    if (!batches.length && Number(item.stock) > 0) {
-        await InventoryBatch.create({
-            itemId: item._id,
-            purchaseDate: new Date(),
-            initialQuantity: Number(item.stock),
-            remainingQuantity: Number(item.stock),
-            unitCost: Number(item.price) || 0,
-            remarks: 'Opening balance'
-        });
-        batches = await InventoryBatch.find({ itemId: item._id });
-    }
-    return batches;
-}
-
-async function usableInventoryQuantity(item) {
-    const batches = await ensureInventoryBatchCoverage(item);
-    if (!batches.length) return Math.max(0, Number(item.stock) || 0);
-    return batches.reduce((total, batch) => total + (isBatchUsable(batch) ? Number(batch.remainingQuantity) || 0 : 0), 0);
-}
-
-async function refreshInventoryStock(item) {
-    const stock = await usableInventoryQuantity(item);
-    item.stock = stock;
-    item.status = stock > 0 ? 'Available' : 'Sold Out';
-    await item.save();
-    return item;
-}
-
-async function createInventoryBatch(item, { quantity, purchaseDate, expirationDate, unitCost, remarks }) {
-    const batch = await InventoryBatch.create({
-        itemId: item._id,
-        purchaseDate: purchaseDate ? new Date(purchaseDate) : new Date(),
-        expirationDate: expirationDate ? new Date(expirationDate) : null,
-        initialQuantity: quantity,
-        remainingQuantity: quantity,
-        unitCost: Math.max(0, Number(unitCost) || 0),
-        remarks: String(remarks || '').trim().slice(0, 300)
-    });
-    await refreshInventoryStock(item);
-    return batch;
-}
-
-async function consumeInventoryBatches(item, quantity, options = {}) {
-    let batches = await ensureInventoryBatchCoverage(item);
-    const today = inventoryDayStart();
-    const selectedBatchId = options.batchId ? String(options.batchId) : '';
-    batches = batches.filter(batch => Number(batch.remainingQuantity) > 0 &&
-        (selectedBatchId ? String(batch._id) === selectedBatchId : options.includeExpired || isBatchUsable(batch, today)));
-    batches.sort((a, b) => {
-        if (!a.expirationDate && !b.expirationDate) return new Date(a.purchaseDate) - new Date(b.purchaseDate);
-        if (!a.expirationDate) return 1;
-        if (!b.expirationDate) return -1;
-        return new Date(a.expirationDate) - new Date(b.expirationDate);
-    });
-    const available = batches.reduce((sum, batch) => sum + Number(batch.remainingQuantity || 0), 0);
-    if (available < quantity) return null;
-
-    let remaining = quantity;
-    let lossValue = 0;
-    for (const batch of batches) {
-        if (remaining <= 0) break;
-        const taken = Math.min(remaining, Number(batch.remainingQuantity));
-        batch.remainingQuantity -= taken;
-        await batch.save();
-        remaining -= taken;
-        lossValue += taken * Number(batch.unitCost || 0);
-    }
-    await refreshInventoryStock(item);
-    return { lossValue: Number(lossValue.toFixed(2)), batches };
-}
-
 async function shiftLinkedSupplies(productName, quantity, sign) {
     const product = await Product.findOne({ name: productName }).select('_id');
     if (!product) return [];
+    return shiftLinkedSuppliesByProductId(product._id, quantity, sign);
+}
+
+async function shiftLinkedSuppliesByProductId(productId, quantity, sign) {
     const supplies = await InventoryItem.find({
-        $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
+        $or: [{ menuProductIds: productId }, { menuProductId: productId }]
     });
     if (!supplies.length) return [];
     await Promise.all(supplies.map(async item => {
@@ -567,9 +479,72 @@ async function shiftLinkedSupplies(productName, quantity, sign) {
     return supplies;
 }
 
+async function resolveOrderProducts(items) {
+    const productIds = [...new Set(items.map(item => String(item.productId || "").trim()).filter(Boolean))];
+    const productsById = new Map();
+    await Promise.all(productIds.map(async productId => {
+        const product = await Product.findOne(idMatchFilter(productId)).lean();
+        if (!product) {
+            const error = new Error(`The selected menu item "${items.find(item => String(item.productId).trim() === productId)?.name || "Item"}" no longer exists. Refresh the menu and try again.`);
+            error.statusCode = 409;
+            throw error;
+        }
+        productsById.set(productId, product);
+    }));
+
+    const legacyNames = [...new Set(items
+        .filter(item => !String(item.productId || "").trim())
+        .map(item => item.name)
+        .filter(Boolean))];
+    const legacyProducts = legacyNames.length
+        ? await Product.find({ name: { $in: legacyNames } }).lean()
+        : [];
+    const productsByName = new Map();
+    for (const product of legacyProducts) {
+        const matches = productsByName.get(product.name) || [];
+        matches.push(product);
+        productsByName.set(product.name, matches);
+    }
+
+    const itemProducts = [];
+    for (const item of items) {
+        let product = productsById.get(String(item.productId || "").trim()) || null;
+        if (!String(item.productId || "").trim()) {
+            let candidates = productsByName.get(item.name) || [];
+            if (candidates.length > 1 && item.category) {
+                const categoryMatches = candidates.filter(candidate =>
+                    String(candidate.category || "").toLowerCase() === String(item.category).toLowerCase()
+                );
+                if (categoryMatches.length) candidates = categoryMatches;
+            }
+            if (candidates.length > 1 && Number.isFinite(Number(item.price))) {
+                const priceMatches = candidates.filter(candidate =>
+                    Math.abs(Number(candidate.price) - Number(item.price)) < 0.005
+                );
+                if (priceMatches.length) candidates = priceMatches;
+            }
+            if (candidates.length > 1) {
+                const error = new Error(`More than one menu item is named "${item.name}". This saved order needs a product ID; remove it from the offline queue and place it again.`);
+                error.statusCode = 409;
+                throw error;
+            }
+            product = candidates[0] || null;
+        }
+
+        if (product) {
+            item.productId = String(product._id);
+            item.name = product.name;
+            item.category = String(product.category || item.category || "").trim();
+        }
+        itemProducts.push(product);
+    }
+    return itemProducts;
+}
+
 async function normalizeOrderPayload(input) {
     const items = Array.isArray(input.items)
         ? input.items.map(item => ({
+            productId: String(item.productId || "").trim(),
             name: String(item.name || "Item").trim(),
             category: String(item.category || "").trim(),
             quantity: Math.max(1, Number(item.quantity) || 1),
@@ -579,19 +554,15 @@ async function normalizeOrderPayload(input) {
         : [];
 
     const round2 = n => Math.round(n * 100) / 100;
-    const productNames = [...new Set(items.map(item => item.name).filter(Boolean))];
-    const menuItems = productNames.length
-        ? await Product.find({ name: { $in: productNames } }).lean()
-        : [];
-    const productMap = new Map(menuItems.map(product => [product.name, product]));
+    const itemProducts = await resolveOrderProducts(items);
 
     const itemCategories = new Map();
-    for (const item of items) {
-        const product = productMap.get(item.name);
+    for (const [index, item] of items.entries()) {
+        const product = itemProducts[index];
         const category = String(product && product.category ? product.category : item.category).trim();
         item.category = category;
         const normalizedCategory = category.toLowerCase();
-        itemCategories.set(item.name, normalizedCategory);
+        itemCategories.set(item, normalizedCategory);
         const productStation = String(product && product.preparationStation ? product.preparationStation : "").trim();
         if (productStation) {
             item.preparationStation = inferPreparationStation(productStation, category);
@@ -602,11 +573,11 @@ async function normalizeOrderPayload(input) {
 
     const computedSubtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const eligibleDrinks = items.filter(item => {
-        const category = itemCategories.get(item.name) || "";
+        const category = itemCategories.get(item) || "";
         return isDrinkCategoryName(category) || isDrinkCategoryName(item.name) || item.preparationStation === 'Barista';
     });
     const eligibleFoods = items.filter(item => {
-        const category = itemCategories.get(item.name) || "";
+        const category = itemCategories.get(item) || "";
         return isFoodCategoryName(category) || isFoodCategoryName(item.name) || item.preparationStation === 'Kitchen';
     });
     const topDrink = eligibleDrinks.sort((a, b) => (b.price * b.quantity) - (a.price * a.quantity))[0];
@@ -701,7 +672,10 @@ function writeLog(action, actor = "", targetId = "", detail = "") {
         actor: String(actor || "").slice(0, 100),
         targetId: String(targetId || ""),
         detail: String(detail || "").slice(0, 500)
-    }).catch(() => { });
+    }).catch(err => {
+        console.error(`Audit log write failed (${action}):`, err.message);
+        return null;
+    });
 }
 
 // Throttled "last seen" tracker — at most one DB write per user per 60s,
@@ -791,20 +765,28 @@ function authRequired(roles) {
 async function verifyManagerOverride(req) {
     if (req.user.role !== 'Cashier') return { authorizer: null };
 
-    const pin = String(req.body && req.body.managerOverridePin || '');
-    if (!pin) {
+    const username = String(req.body && req.body.managerOverrideUsername || '').trim().toLowerCase();
+    const password = String(req.body && req.body.managerOverridePassword || '');
+    if (!username || !password) {
         return { status: 403, error: 'Manager or Admin authorization is required for this action.' };
     }
 
-    const authorizers = await User.find({ role: { $in: ['Admin', 'Manager'] }, status: 'Active' });
-    for (const user of authorizers) {
-        const matches = isBcryptHash(user.password)
-            ? await bcrypt.compare(pin, user.password)
-            : user.password === pin;
-        if (matches) return { authorizer: user };
+    const authorizer = await User.findOne({
+        username,
+        role: { $in: ['Admin', 'Manager'] },
+        status: 'Active'
+    });
+    if (!authorizer) {
+        await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
+        return { status: 403, error: 'The Manager or Admin username/password is invalid.' };
     }
 
-    return { status: 403, error: 'The Manager or Admin password/PIN is invalid.' };
+    const matches = isBcryptHash(authorizer.password)
+        ? await bcrypt.compare(password, authorizer.password)
+        : authorizer.password === password;
+    if (matches) return { authorizer };
+
+    return { status: 403, error: 'The Manager or Admin username/password is invalid.' };
 }
 
 // One-time migration: strip legacy wrong-order fields from stored orders.
@@ -925,6 +907,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
 app.get('/api/auth/me', authRequired(), (req, res) => {
     res.json({
         success: true,
+        id: String(req.user.id),
         username: req.user.username,
         role: req.user.role,
         session: { jti: req.session.jti, createdAt: req.session.createdAt }
@@ -997,9 +980,8 @@ app.put('/api/auth/password', authRequired(), async (req, res) => {
         if (!currentPassword || !newPassword) {
             return res.status(400).json({ error: 'Current and new password are required.' });
         }
-        if (String(newPassword).length < 8) {
-            return res.status(400).json({ error: 'New password must be at least 8 characters.' });
-        }
+        const passwordError = validatePassword(newPassword, req.user.username);
+        if (passwordError) return res.status(400).json({ error: passwordError });
         const user = await User.findOne(idMatchFilter(req.user.id));
         if (!user) return res.status(404).json({ error: 'User not found' });
 
@@ -1013,14 +995,23 @@ app.put('/api/auth/password', authRequired(), async (req, res) => {
             return res.status(401).json({ error: 'Current password is incorrect.' });
         }
 
-        user.password = await bcrypt.hash(String(newPassword), 10);
-        await user.save();
+        const updatedUser = await User.findOneAndUpdate(
+            { $and: [idMatchFilter(req.user.id), { password: user.password }] },
+            { $set: { password: await bcrypt.hash(String(newPassword), 10) } },
+            { new: true }
+        ).select('_id');
+        if (!updatedUser) {
+            const stillExists = await User.exists(idMatchFilter(req.user.id));
+            return stillExists
+                ? res.status(409).json({ error: 'Password changed before this request completed. Please try again.' })
+                : res.status(404).json({ error: 'Account no longer exists. Please contact an administrator.' });
+        }
 
         const revoked = await Session.updateMany(
-            { userId: user._id, jti: { $ne: req.session.jti }, revoked: false },
+            { userId: req.user.id, jti: { $ne: req.session.jti }, revoked: false },
             { $set: { revoked: true } }
         );
-        writeLog('user.password', req.user.username, String(user._id),
+        writeLog('user.password', req.user.username, String(req.user.id),
             `Password changed — ${revoked.modifiedCount} other session(s) logged out`);
         res.json({ success: true, revoked: revoked.modifiedCount });
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -1071,6 +1062,15 @@ app.get('/api/orders', authRequired(), async (req, res) => {
 // order instead of creating a duplicate (offline-queue retries).
 app.post('/api/orders', authRequired(), async (req, res) => {
     try {
+        // Return a saved order before resolving item names; a retry may be an
+        // older queued payload without IDs, or the menu may have changed.
+        const clientOrderId = String(req.body && req.body.clientOrderId || "").trim().slice(0, 100);
+        if (clientOrderId) {
+            const existing = await Order.findOne({ clientOrderId });
+            if (existing) {
+                return res.json(existing);
+            }
+        }
         const payload = await normalizeOrderPayload(req.body);
         if (!Array.isArray(payload.items) || !payload.items.length) {
             return res.status(400).json({ error: 'Order must include at least one item.' });
@@ -1083,94 +1083,176 @@ app.post('/api/orders', authRequired(), async (req, res) => {
             payload.cashier = req.user.username;
         }
 
-        // 0) Idempotency guard — a retried offline order must not double-save.
-        if (payload.clientOrderId) {
-            const existing = await Order.findOne({ clientOrderId: payload.clientOrderId });
-            if (existing) {
-                return res.json(existing);
-            }
-        }
-
-        // 1) Verify stock for every item before touching anything — menu
-        //    stock first, then the linked supply ledger (ingredients).
-        const shortages = [];
+        // Reserve stock with conditional atomic decrements. A read-then-write
+        // check allows two cashiers to both sell the same final unit.
+        const quantities = new Map();
         for (const item of payload.items) {
-            const product = await Product.findOne({ name: item.name }).select('stock status');
-            if (!product) continue; // item not tracked in the menu → allow
-            const supplies = await InventoryItem.find({
-                $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
-            });
-            if (!supplies.length && (Number(product.stock) || 0) < item.quantity) {
-                shortages.push({ name: item.name, available: Number(product.stock) || 0, requested: item.quantity });
-            }
-            for (const supply of supplies) {
-                const unitsPerSale = Number.isFinite(Number(supply.unitsPerSale))
-                    ? Math.max(0, Number(supply.unitsPerSale))
-                    : 1;
-                const needed = item.quantity * unitsPerSale;
-                const available = await usableInventoryQuantity(supply);
-                if (needed > 0 && available < needed) {
-                    shortages.push({
-                        name: `${item.name} (needs ${supply.productName})`,
-                        available,
-                        requested: needed
-                    });
+            if (!item.productId) continue;
+            quantities.set(item.productId, (quantities.get(item.productId) || 0) + item.quantity);
+        }
+        const reservations = [];
+        const shortages = [];
+        const restoreReservations = async () => {
+            for (const reservation of reservations.reverse()) {
+                if (reservation.kind === 'product') {
+                    const restored = await Product.findOneAndUpdate(
+                        idMatchFilter(reservation.id),
+                        { $inc: { stock: reservation.quantity } },
+                        { returnDocument: 'after' }
+                    );
+                    if (restored && restored.stock > 0) {
+                        await Product.updateOne(
+                            { $and: [idMatchFilter(reservation.id), { stock: { $gt: 0 } }] },
+                            { $set: { status: 'Available' } }
+                        );
+                    }
+                } else {
+                    const restored = await InventoryItem.findOneAndUpdate(
+                        { _id: reservation.id },
+                        { $inc: { stock: reservation.quantity } },
+                        { returnDocument: 'after' }
+                    );
+                    if (restored && restored.stock > 0) {
+                        await InventoryItem.updateOne(
+                            { _id: reservation.id, stock: { $gt: 0 } },
+                            { $set: { status: 'Available' } }
+                        );
+                    }
                 }
             }
-        }
-        if (shortages.length) {
-            const detail = shortages
-                .map(s => `• ${s.name} — only ${s.available} left (needed ${s.requested})`)
-                .join('\n');
-            return res.status(409).json({ error: `Not enough stock to complete this order:\n${detail}` });
+        };
+
+        try {
+            for (const [productId, quantity] of quantities) {
+                const product = await Product.findOne(idMatchFilter(productId)).select('_id name stock status');
+                if (!product) {
+                    const error = new Error('A selected menu item no longer exists. Refresh the menu and try again.');
+                    error.statusCode = 409;
+                    throw error;
+                }
+                const name = product.name;
+                if (['out of stock', 'sold out'].includes(String(product.status || '').toLowerCase())) {
+                    shortages.push({ name, available: Number(product.stock) || 0, requested: quantity });
+                    break;
+                }
+
+                const supplies = await InventoryItem.find({
+                    $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
+                });
+                if (!supplies.length) {
+                    const reserved = await Product.updateOne(
+                        { $and: [
+                            idMatchFilter(productId),
+                            { stock: { $gte: quantity } },
+                            { status: { $nin: ['Out of Stock', 'Sold Out'] } }
+                        ] },
+                        { $inc: { stock: -quantity } }
+                    );
+                    if (!reserved.modifiedCount) {
+                        const current = await Product.findOne(idMatchFilter(productId)).select('stock');
+                        shortages.push({
+                            name,
+                            available: Number(current && current.stock) || 0,
+                            requested: quantity
+                        });
+                        break;
+                    }
+                    reservations.push({ kind: 'product', id: product._id, quantity });
+                    continue;
+                }
+
+                for (const supply of supplies) {
+                    const unitsPerSale = Number.isFinite(Number(supply.unitsPerSale))
+                        ? Math.max(0, Number(supply.unitsPerSale))
+                        : 1;
+                    const needed = quantity * unitsPerSale;
+                    if (needed <= 0) continue;
+                    if (['out of stock', 'sold out'].includes(String(supply.status || '').toLowerCase())) {
+                        shortages.push({
+                            name: `${name} (needs ${supply.productName})`,
+                            available: Number(supply.stock) || 0,
+                            requested: needed
+                        });
+                        break;
+                    }
+                    const reserved = await InventoryItem.updateOne(
+                        { _id: supply._id, stock: { $gte: needed } },
+                        { $inc: { stock: -needed } }
+                    );
+                    if (!reserved.modifiedCount) {
+                        const current = await InventoryItem.findById(supply._id).select('stock');
+                        shortages.push({
+                            name: `${name} (needs ${supply.productName})`,
+                            available: Number(current && current.stock) || 0,
+                            requested: needed
+                        });
+                        break;
+                    }
+                    reservations.push({ kind: 'inventory', id: supply._id, quantity: needed });
+                    await InventoryItem.updateOne(
+                        { _id: supply._id, stock: { $lte: 0 } },
+                        { $set: { status: 'Sold Out' } }
+                    );
+                }
+                if (shortages.length) break;
+            }
+
+            if (shortages.length) {
+                await restoreReservations();
+                reservations.length = 0;
+                const detail = shortages
+                    .map(s => `• ${s.name} — only ${s.available} left (needed ${s.requested})`)
+                    .join('\n');
+                return res.status(409).json({ error: `Not enough stock to complete this order:\n${detail}` });
+            }
+        } catch (err) {
+            await restoreReservations();
+            throw err;
         }
 
-        // 2) Save the order first. If a concurrent retry won the race, the
-        //    unique clientOrderId index rejects this insert before any stock
-        //    is touched — return the winner instead.
+        // Stock is reserved before the order insert. If an offline retry wins
+        // the unique-key race, release this request's reservation.
         let newOrder = new Order(payload);
         try {
             newOrder = await newOrder.save();
         } catch (err) {
             if (payload.clientOrderId && err.code === 11000) {
+                await restoreReservations();
+                reservations.length = 0;
                 const existing = await Order.findOne({ clientOrderId: payload.clientOrderId });
                 if (existing) {
                     return res.json(existing);
                 }
+            } else {
+                await restoreReservations();
             }
             throw err;
         }
 
-        // 3) Deduct stock, then auto-flag sold-out items.
-        for (const item of payload.items) {
+        // Synchronize menu availability after reserving any linked supplies.
+        const linkedProductIds = [...quantities.keys()];
+        await syncProductsFromInventory(linkedProductIds);
+        for (const productId of linkedProductIds) {
             await Product.updateOne(
-                { name: item.name },
-                { $inc: { stock: -item.quantity } }
+                { $and: [idMatchFilter(productId), { stock: { $lte: 0 } }] },
+                { $set: { status: "Out of Stock" } }
             );
-            // Ingredient tracking — the sale consumes the linked supplies too.
-            const shifted = await shiftLinkedSupplies(item.name, item.quantity, -1);
-            await syncProductsFromInventory(shifted.flatMap(supply =>
-                Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
-            ));
         }
-        await Product.updateMany(
-            { name: { $in: payload.items.map(i => i.name) }, stock: { $lte: 0 } },
-            { status: "Out of Stock" }
-        );
 
         console.log(`Order persisted: receipt ${payload.receiptId}, id ${newOrder._id}, database ${mongoose.connection.db?.databaseName || 'unknown'}`);
 
         // 4) Fire-and-forget owner alert when an item drops below its
         //    threshold (deduped to one email per item per day).
         for (const item of payload.items) {
-            const product = await Product.findOne({ name: item.name }).select('name stock lowStockThreshold');
+            if (!item.productId) continue;
+            const product = await Product.findOne(idMatchFilter(item.productId)).select('name stock lowStockThreshold');
             if (product && Number(product.stock) < Number(product.lowStockThreshold)) {
                 trySendLowStockAlert(product).catch(err => console.error('Low-stock email failed:', err.message));
             }
         }
 
         res.status(201).json(newOrder);
-    } catch (err) { res.status(400).json({ error: err.message }); }
+    } catch (err) { res.status(err.statusCode || 400).json({ error: err.message }); }
 });
 
 app.delete('/api/orders/:id', authRequired(['Admin']), async (req, res) => {
@@ -1197,42 +1279,38 @@ const voidOrderHandler = async (req, res) => {
         if (req.user.role === 'Cashier' && String(order.cashier || '').toLowerCase() !== String(req.user.username || '').toLowerCase()) {
             return res.status(403).json({ error: 'Cashiers can void only their own orders.' });
         }
-        if (order.status === "Voided" || order.status === "Refunded") {
-            return res.status(409).json({ error: 'Voided or refunded orders cannot be voided again.' });
+        if (order.status !== 'Completed') {
+            return res.status(409).json({ error: 'Only completed orders can be voided.' });
         }
+        const itemProducts = await resolveOrderProducts(order.items || []);
+        const voidedAt = new Date();
+        const voidReason = String((req.body && req.body.reason) || "").trim().slice(0, 300);
+        const voidedOrder = await Order.findOneAndUpdate(
+            { $and: [idMatchFilter(order._id), { status: 'Completed' }] },
+            { $set: { status: 'Voided', voidedBy: req.user.username || '', voidedAt, voidReason } },
+            { returnDocument: 'after' }
+        );
+        if (!voidedOrder) return res.status(409).json({ error: 'Order was already changed by another request.' });
 
-        // Restore menu stock for every item, then clear sold-out flags.
-        for (const item of order.items || []) {
-            await Product.updateOne(
-                { name: item.name },
-                { $inc: { stock: item.quantity } }
-            );
+        // Claim the state transition before restoring stock so concurrent
+        // void/refund requests cannot return the same inventory twice.
+        for (const [index, item] of (voidedOrder.items || []).entries()) {
+            const product = itemProducts[index];
+            if (!product) continue;
+            await Product.updateOne(idMatchFilter(product._id), { $inc: { stock: item.quantity } });
             // Ingredient tracking — voiding returns the linked supplies too.
-            const shifted = await shiftLinkedSupplies(item.name, item.quantity, 1);
+            const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
             await syncProductsFromInventory(shifted.flatMap(supply =>
                 Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
             ));
         }
-
-        order.status = "Voided";
-        order.voidedBy = req.user.username || "";
-        order.voidedAt = new Date();
-        order.voidReason = String((req.body && req.body.reason) || "").trim().slice(0, 300);
-
-        // updateOne via the casting-proof filter instead of order.save() —
-        // save() rebuilds the filter from the doc's _id and mongoose casts it
-        // to ObjectId, which silently misses string _ids (older data).
-        await Order.updateOne(
-            idMatchFilter(order._id),
-            { $set: { status: order.status, voidedBy: order.voidedBy, voidedAt: order.voidedAt, voidReason: order.voidReason } }
-        );
-        writeLog('order.void', req.user.username, String(order._id),
-            `Order #${order.receiptId} voided by ${req.user.username}` +
+        await writeLog('order.void', req.user.username, String(voidedOrder._id),
+            `Order #${voidedOrder.receiptId} voided by ${req.user.username}` +
             `${override.authorizer ? ` - Authorized by ${override.authorizer.username}` : ''}` +
-            ` (₱${order.total.toFixed(2)})${order.voidReason ? ' — ' + order.voidReason : ''}`);
+            ` (₱${voidedOrder.total.toFixed(2)})${voidReason ? ' — ' + voidReason : ''}`);
 
-        res.json(order);
-    } catch (err) { res.status(500).json({ error: err.message }); }
+        res.json(voidedOrder);
+    } catch (err) { res.status(err.statusCode || 500).json({ error: err.message }); }
 };
 app.patch('/api/orders/:id/void', authRequired(), managerOverrideLimiter, voidOrderHandler);
 // Accept POST as well for clients that model state-changing actions uniformly.
@@ -1250,38 +1328,40 @@ app.post('/api/orders/:id/refund', authRequired(), managerOverrideLimiter, async
         if (req.user.role === 'Cashier' && String(order.cashier || '').toLowerCase() !== String(req.user.username || '').toLowerCase()) {
             return res.status(403).json({ error: 'Cashiers can refund only their own orders.' });
         }
-        if (order.status === 'Refunded') return res.status(409).json({ error: 'Order is already refunded.' });
-        if (order.status === 'Voided') return res.status(409).json({ error: 'Voided orders cannot be refunded.' });
+        if (order.status !== 'Completed') {
+            return res.status(409).json({ error: 'Only completed orders can be refunded.' });
+        }
+        const itemProducts = await resolveOrderProducts(order.items || []);
 
-        for (const item of order.items || []) {
-            await Product.updateOne(
-                { name: item.name },
-                { $inc: { stock: item.quantity } }
-            );
-            const shifted = await shiftLinkedSupplies(item.name, item.quantity, 1);
+        const refundedAt = new Date();
+        const refundReason = String(req.body && req.body.reason || '').trim().slice(0, 300) || 'Reason not provided';
+        const refundedOrder = await Order.findOneAndUpdate(
+            { $and: [idMatchFilter(order._id), { status: 'Completed' }] },
+            { $set: { status: 'Refunded', refundedBy: req.user.username || '', refundedAt, refundReason } },
+            { returnDocument: 'after' }
+        );
+        if (!refundedOrder) return res.status(409).json({ error: 'Order was already changed by another request.' });
+
+        for (const [index, item] of (refundedOrder.items || []).entries()) {
+            const product = itemProducts[index];
+            if (!product) continue;
+            await Product.updateOne(idMatchFilter(product._id), { $inc: { stock: item.quantity } });
+            const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
             await syncProductsFromInventory(shifted.flatMap(supply =>
                 Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
             ));
         }
-
-        order.status = 'Refunded';
-        order.refundedBy = req.user.username || '';
-        order.refundedAt = new Date();
-        await Order.updateOne(
-            idMatchFilter(order._id),
-            { $set: { status: order.status, refundedBy: order.refundedBy, refundedAt: order.refundedAt } }
-        );
         await writeLog(
             'order.refund',
             req.user.username,
-            String(order._id),
-            `Order #${order.receiptId} refunded by ${req.user.username}` +
-            `${override.authorizer ? ` - Authorized by ${override.authorizer.username}` : ''}`
+            String(refundedOrder._id),
+            `Order #${refundedOrder.receiptId} refunded by ${req.user.username} (₱${refundedOrder.total.toFixed(2)})` +
+            `${override.authorizer ? ` - Authorized by ${override.authorizer.username}` : ''} — ${refundReason}`
         );
 
-        res.json(order);
+        res.json(refundedOrder);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.statusCode || 500).json({ error: err.message });
     }
 });
 
@@ -1506,9 +1586,8 @@ app.post('/api/users', authRequired(['Admin']), async (req, res) => {
         if (!username || !password) {
             return res.status(400).json({ error: 'Username and password are required.' });
         }
-        if (String(password).length < 8) {
-            return res.status(400).json({ error: 'Password must be at least 8 characters.' });
-        }
+        const passwordError = validatePassword(password, username);
+        if (passwordError) return res.status(400).json({ error: passwordError });
         if (!['Admin', 'Manager', 'Cashier'].includes(role)) {
             return res.status(400).json({ error: 'Role must be Admin, Manager, or Cashier.' });
         }
@@ -1547,9 +1626,8 @@ app.put('/api/users/:id', authRequired(['Admin']), async (req, res) => {
 
         // Only re-hash when the password actually changed.
         if (update.password && update.password !== existing.password) {
-            if (String(update.password).length < 8) {
-                return res.status(400).json({ error: 'Password must be at least 8 characters.' });
-            }
+            const passwordError = validatePassword(update.password, update.username || existing.username);
+            if (passwordError) return res.status(400).json({ error: passwordError });
             update.password = await bcrypt.hash(String(update.password), 10);
         } else {
             delete update.password;
@@ -1560,15 +1638,25 @@ app.put('/api/users/:id', authRequired(['Admin']), async (req, res) => {
         const accessChanged = Boolean(update.password)
             || (Object.prototype.hasOwnProperty.call(update, 'role') && update.role !== existing.role)
             || (Object.prototype.hasOwnProperty.call(update, 'status') && update.status !== existing.status);
+        const changes = [];
+        for (const field of ['username', 'role', 'status']) {
+            if (Object.prototype.hasOwnProperty.call(update, field) && update[field] !== existing[field]) {
+                changes.push(`${field} "${existing[field]}" → "${updated[field]}"`);
+            }
+        }
+        if (update.password) changes.push('password changed');
         if (accessChanged) {
             const revoked = await Session.updateMany(
                 { userId: updated._id, revoked: false },
                 { $set: { revoked: true } }
             );
             writeLog('user.update', req.user.username, String(updated._id),
-                `Access changed for "${updated.username}" — ${revoked.modifiedCount} session(s) revoked`);
+                `Access changed for "${updated.username}"` +
+                (changes.length ? ` — ${changes.join(', ')}` : '') +
+                ` — ${revoked.modifiedCount} session(s) revoked`);
         } else {
-            writeLog('user.update', req.user.username, String(updated._id), `Updated account "${updated.username}"`);
+            writeLog('user.update', req.user.username, String(updated._id),
+                `Updated account "${updated.username}"` + (changes.length ? ` — ${changes.join(', ')}` : ''));
         }
         res.json(sanitizeUser(updated));
     } catch (err) { res.status(400).json({ error: err.message }); }
@@ -1577,7 +1665,19 @@ app.put('/api/users/:id', authRequired(['Admin']), async (req, res) => {
 app.delete('/api/users/:id', authRequired(['Admin']), async (req, res) => {
     try {
         if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid user id' });
-        const deleted = await User.findOneAndDelete(idMatchFilter(req.params.id));
+        const target = await User.findOne(idMatchFilter(req.params.id)).select('_id username');
+        if (!target) return res.status(404).json({ error: 'User account not found.' });
+        const deletingSelf = String(target._id) === String(req.user.id)
+            || String(target.username).trim().toLowerCase() === String(req.user.username).trim().toLowerCase();
+        if (deletingSelf) {
+            return res.status(409).json({ error: 'You cannot delete your own Admin account.' });
+        }
+        const deleted = await User.findOneAndDelete({
+            $and: [
+                idMatchFilter(req.params.id),
+                { username: target.username }
+            ]
+        });
         if (deleted) {
             await Session.updateMany(
                 { userId: deleted._id, revoked: false },
@@ -1594,18 +1694,7 @@ app.delete('/api/users/:id', authRequired(['Admin']), async (req, res) => {
 // Cashiers need the read-only supply ledger to compute menu availability;
 // writes remain restricted to admins below.
 app.get('/api/inventory', authRequired(), async (req, res) => {
-    try {
-        const items = await InventoryItem.find({});
-        const result = await Promise.all(items.map(async item => {
-            await refreshInventoryStock(item);
-            const batches = await InventoryBatch.find({ itemId: item._id }).sort({ expirationDate: 1, purchaseDate: 1 });
-            return { ...item.toObject(), batches };
-        }));
-        await syncProductsFromInventory(items.flatMap(item => [
-            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []), item.menuProductId
-        ]));
-        res.json(result);
-    } catch (err) { res.status(500).json({ error: err.message }); }
+    try { res.json(await InventoryItem.find({})); } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) => {
@@ -1755,60 +1844,7 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             ...(Array.isArray(updated.menuProductIds) ? updated.menuProductIds : []),
             updated.menuProductId
         ]);
-        res.json({ ...updated.toObject(), batch, defective, received });
-    } catch (err) { res.status(400).json({ error: err.message }); }
-});
-
-app.post('/api/inventory/:id/loss', authRequired(['Admin', 'Manager']), async (req, res) => {
-    try {
-        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid inventory id' });
-        const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
-        if (!item) return res.status(404).json({ error: 'Inventory item not found' });
-        const body = req.body || {};
-        const quantity = Number(body.quantity);
-        const allowed = ['Expired', 'Spoiled / Contaminated', 'Defective / Damaged on Delivery', 'Spillage / Preparation Waste'];
-        const classification = String(body.classification || '').trim();
-        const stageDetected = String(body.stageDetected || 'In Storage').trim();
-        if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'Quantity affected must be above zero.' });
-        if (!allowed.includes(classification)) return res.status(400).json({ error: 'Select a valid stock condition.' });
-        if (!['Upon Delivery', 'In Storage'].includes(stageDetected)) return res.status(400).json({ error: 'Select when the condition was detected.' });
-
-        let selectedBatch = null;
-        if (body.batchId) {
-            if (!isValidObjectId(body.batchId)) return res.status(400).json({ error: 'Invalid batch id.' });
-            selectedBatch = await InventoryBatch.findOne({ _id: body.batchId, itemId: item._id });
-            if (!selectedBatch) return res.status(404).json({ error: 'Batch not found for this item.' });
-            if (classification === 'Expired' && (!selectedBatch.expirationDate || isBatchUsable(selectedBatch))) {
-                return res.status(400).json({ error: 'Select a batch that is past its expiration date.' });
-            }
-        }
-        const consumed = await consumeInventoryBatches(item, quantity, {
-            batchId: body.batchId,
-            includeExpired: classification === 'Expired'
-        });
-        if (!consumed) return res.status(409).json({ error: 'Quantity exceeds the selected batch stock.' });
-        const unitCost = quantity ? Number((consumed.lossValue / quantity).toFixed(2)) : 0;
-        const record = await WasteItem.create({
-            productName: item.productName,
-            category: item.category,
-            cashier: req.user.username,
-            quantity,
-            price: unitCost,
-            totalCost: consumed.lossValue,
-            reason: classification,
-            note: String(body.remarks || '').trim().slice(0, 300),
-            classification,
-            stageDetected,
-            batchId: String(body.batchId || (consumed.batches[0] && consumed.batches[0]._id) || ''),
-            supplierReturn: classification === 'Defective / Damaged on Delivery',
-            date: new Date()
-        });
-        writeLog('inventory.loss', req.user.username, String(record._id),
-            `Adjusted "${item.productName}" -${quantity} (${classification}, ${stageDetected}; loss ₱${consumed.lossValue.toFixed(2)})`);
-        await syncProductsFromInventory([
-            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []), item.menuProductId
-        ]);
-        res.status(201).json({ record, item: await InventoryItem.findOne(idMatchFilter(req.params.id)) });
+        res.json(updated);
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -2142,10 +2178,11 @@ app.post('/api/settings/owner-alerts/test', testEmailLimiter, authRequired(['Adm
         if (!isEmailConfigured()) {
             return res.status(400).json({ error: 'Email sending is not configured. Add SMTP_HOST/SMTP_USER/SMTP_PASS (or RESEND_API_KEY + EMAIL_FROM) to the server environment.' });
         }
+        const summary = await buildDailySummaryEmail();
         const result = await sendAlertMail({
             to: s.recipients[0],
-            subject: 'Test email — Owner Alerts',
-            html: '<p>If you can read this, owner alert emails are working.</p>'
+            subject: `[TEST] ${summary.subject}`,
+            html: `<p style="font-family:Arial,sans-serif;color:#888">Test preview generated on demand. This does not send or change the scheduled daily summary.</p>${summary.html}`
         });
         if (result.ok) return res.json({ ok: true });
         res.status(502).json({ error: `Email failed: ${result.error}` });
@@ -2164,7 +2201,9 @@ async function seedDefaultAdmin() {
             if (!password) {
                 throw new Error('SEED_ADMIN_PASSWORD is required before creating the first Admin account.');
             }
-            if (IS_PRODUCTION_CONFIG && password.length < 16) {
+            const passwordError = validatePassword(password, username);
+            if (passwordError) throw new Error(`SEED_ADMIN_PASSWORD is invalid: ${passwordError}`);
+            if (IS_PRODUCTION_CONFIG && Array.from(password).length < 16) {
                 throw new Error('SEED_ADMIN_PASSWORD must be at least 16 characters in production.');
             }
             const hashed = await bcrypt.hash(password, 10);

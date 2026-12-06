@@ -4,12 +4,14 @@
    ========================================================================== */
 
 process.env.JWT_SECRET = 'test-secret';
-process.env.SEED_ADMIN_PASSWORD = 'admin123';
+process.env.SEED_ADMIN_PASSWORD = 'Cafe!Demo Table 2026';
 
 const { spawnSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const request = require('supertest');
 
 let mongod;
@@ -45,9 +47,9 @@ beforeAll(async () => {
     await waitForMongo();
     await waitForSeed();
 
-    // The default admin (admin/admin123) is seeded automatically on connect;
+    // The default admin (admin/Cafe!Demo Table 2026) is seeded automatically on connect;
     // a 409 means it already exists — either way the account is available.
-    const adminLogin = await login('admin', 'admin123');
+    const adminLogin = await login('admin', 'Cafe!Demo Table 2026');
     adminToken = adminLogin.token;
     expect(adminLogin.status).toBe(200);
 
@@ -55,10 +57,10 @@ beforeAll(async () => {
     const userRes = await request(app)
         .post('/api/users')
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ username: 'tester', password: 'tester123', role: 'Cashier' });
+        .send({ username: 'tester', password: 'Cafe Crew!Table 27', role: 'Cashier' });
     expect([201, 409]).toContain(userRes.status);
 
-    const cashierLogin = await login('tester', 'tester123');
+    const cashierLogin = await login('tester', 'Cafe Crew!Table 27');
     cashierToken = cashierLogin.token;
     expect(cashierLogin.status).toBe(200);
 }, 120000);
@@ -82,6 +84,13 @@ async function getProduct(name) {
         .get('/api/products')
         .set('Authorization', `Bearer ${adminToken}`);
     return (res.body || []).find(p => p.name === name);
+}
+
+async function getProductById(id) {
+    const res = await request(app)
+        .get('/api/products')
+        .set('Authorization', `Bearer ${adminToken}`);
+    return (res.body || []).find(product => String(product._id) === String(id));
 }
 
 describe('Auth', () => {
@@ -116,6 +125,77 @@ describe('Auth', () => {
         expect(output).not.toContain(sentinel);
     });
 
+    test('restore requires an explicit database confirmation before connecting', () => {
+        const scriptPath = path.join(__dirname, '..', 'scripts', 'restore.js');
+        const result = spawnSync(process.execPath, [scriptPath, path.join(__dirname, '..', 'scripts')], {
+            cwd: path.join(__dirname, '..'),
+            env: { ...process.env, MONGO_URI: '' },
+            encoding: 'utf8',
+            timeout: 10000
+        });
+        expect(result.status).toBe(1);
+        expect(`${result.stdout}\n${result.stderr}`).toContain('--confirm-database');
+    });
+
+    test('backup and restore preserve MongoDB ObjectIds and dates in a staging database', async () => {
+        const backendPath = path.join(__dirname, '..');
+        const backupScript = path.join(backendPath, 'scripts', 'backup.js');
+        const restoreScript = path.join(backendPath, 'scripts', 'restore.js');
+        const backupRoot = path.join(backendPath, 'backup');
+        const targetDatabase = 'pos_backup_restore_test';
+        const targetUri = mongod.getUri(targetDatabase);
+        const target = mongoose.connection.getClient().db(targetDatabase);
+        const collectionName = `backup_roundtrip_${Date.now()}`;
+        const id = new mongoose.Types.ObjectId();
+        const relatedId = new mongoose.Types.ObjectId();
+        const createdAt = new Date('2026-10-30T12:34:56.000Z');
+        let generatedBackupPath = null;
+        const existingBackups = new Set(fs.existsSync(backupRoot) ? fs.readdirSync(backupRoot) : []);
+
+        try {
+            await target.dropDatabase();
+            await target.collection(collectionName).insertOne({ _id: id, relatedId, createdAt });
+            const backup = spawnSync(process.execPath, [backupScript], {
+                cwd: backendPath,
+                env: { ...process.env, MONGO_URI: targetUri },
+                encoding: 'utf8',
+                timeout: 45000
+            });
+            const createdFolders = fs.existsSync(backupRoot)
+                ? fs.readdirSync(backupRoot).filter(name => !existingBackups.has(name))
+                : [];
+            if (createdFolders.length === 1) {
+                generatedBackupPath = path.join(backupRoot, createdFolders[0]);
+            }
+            expect(backup.status).toBe(0);
+            expect(createdFolders).toHaveLength(1);
+
+            await target.collection(collectionName).deleteMany({});
+            const restore = spawnSync(process.execPath, [
+                restoreScript,
+                generatedBackupPath,
+                '--confirm-database',
+                targetDatabase
+            ], {
+                cwd: backendPath,
+                env: { ...process.env, MONGO_URI: targetUri },
+                encoding: 'utf8',
+                timeout: 45000
+            });
+            expect(restore.status).toBe(0);
+            const restored = await target.collection(collectionName).findOne({ _id: id });
+            expect(restored._id.equals(id)).toBe(true);
+            expect(restored.relatedId.equals(relatedId)).toBe(true);
+            expect(restored.createdAt).toBeInstanceOf(Date);
+            expect(restored.createdAt.getTime()).toBe(createdAt.getTime());
+        } finally {
+            await target.dropDatabase();
+            if (generatedBackupPath && path.dirname(generatedBackupPath) === path.resolve(backupRoot)) {
+                fs.rmSync(generatedBackupPath, { recursive: true, force: true });
+            }
+        }
+    }, 90000);
+
     test('rejects invalid credentials', async () => {
         const res = await request(app).post('/api/login').send({ username: 'admin', password: 'wrong' });
         expect(res.status).toBe(401);
@@ -135,15 +215,35 @@ describe('Auth', () => {
 });
 
 describe('Session authorization changes', () => {
+    test('Admin cannot delete their own account', async () => {
+        const identity = await request(app)
+            .get('/api/auth/me')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(identity.status).toBe(200);
+        expect(identity.body.id).toBeTruthy();
+
+        const deleted = await request(app)
+            .delete(`/api/users/${identity.body.id}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(deleted.status).toBe(409);
+        expect(deleted.body.error).toBe('You cannot delete your own Admin account.');
+
+        const stillAuthenticated = await request(app)
+            .get('/api/auth/me')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(stillAuthenticated.status).toBe(200);
+        expect(stillAuthenticated.body.id).toBe(identity.body.id);
+    });
+
     test('same account can list both active sign-ins and identify its own session', async () => {
         const created = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'multi-session-test', password: 'tester123', role: 'Cashier' });
+            .send({ username: 'multi-session-test', password: 'Cafe Crew!Table 27', role: 'Cashier' });
         expect(created.status).toBe(201);
 
-        const firstLogin = await login('multi-session-test', 'tester123');
-        const secondLogin = await login('multi-session-test', 'tester123');
+        const firstLogin = await login('multi-session-test', 'Cafe Crew!Table 27');
+        const secondLogin = await login('multi-session-test', 'Cafe Crew!Table 27');
         expect(firstLogin.status).toBe(200);
         expect(secondLogin.status).toBe(200);
 
@@ -161,10 +261,10 @@ describe('Session authorization changes', () => {
         const created = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'session-role-test', password: 'tester123', role: 'Cashier' });
+            .send({ username: 'session-role-test', password: 'Cafe Crew!Table 27', role: 'Cashier' });
         expect(created.status).toBe(201);
 
-        const userLogin = await login('session-role-test', 'tester123');
+        const userLogin = await login('session-role-test', 'Cafe Crew!Table 27');
         expect(userLogin.status).toBe(200);
 
         const updated = await request(app)
@@ -178,7 +278,7 @@ describe('Session authorization changes', () => {
             .set('Authorization', `Bearer ${userLogin.token}`);
         expect(oldSession.status).toBe(401);
 
-        const newLogin = await login('session-role-test', 'tester123');
+        const newLogin = await login('session-role-test', 'Cafe Crew!Table 27');
         expect(newLogin.status).toBe(200);
         expect(newLogin.role).toBe('Manager');
     });
@@ -187,10 +287,10 @@ describe('Session authorization changes', () => {
         const created = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'session-revoke-test', password: 'tester123', role: 'Cashier' });
+            .send({ username: 'session-revoke-test', password: 'Cafe Crew!Table 27', role: 'Cashier' });
         expect(created.status).toBe(201);
 
-        const userLogin = await login('session-revoke-test', 'tester123');
+        const userLogin = await login('session-revoke-test', 'Cafe Crew!Table 27');
         expect(userLogin.status).toBe(200);
         const beforeDelete = await request(app)
             .get('/api/auth/me')
@@ -222,14 +322,14 @@ describe('Session authorization changes', () => {
                 .patch(`/api/orders/${created.body._id}/void`)
                 .set('Authorization', `Bearer ${cashierToken}`)
                 .set('X-Forwarded-For', clientIp)
-                .send({ managerOverridePin: 'wrong-pin' });
+                .send({ managerOverrideUsername: 'admin', managerOverridePassword: 'wrong-pin' });
             expect(denied.status).toBe(403);
         }
         const limited = await request(app)
             .patch(`/api/orders/${created.body._id}/void`)
             .set('Authorization', `Bearer ${cashierToken}`)
             .set('X-Forwarded-For', clientIp)
-            .send({ managerOverridePin: 'wrong-pin' });
+            .send({ managerOverrideUsername: 'admin', managerOverridePassword: 'wrong-pin' });
         expect(limited.status).toBe(429);
     }, 30000);
 });
@@ -270,9 +370,9 @@ describe('Orders & stock', () => {
         const userRes = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'othercashier', password: 'tester123', role: 'Cashier' });
+            .send({ username: 'othercashier', password: 'Cafe Crew!Table 27', role: 'Cashier' });
         expect([201, 409]).toContain(userRes.status);
-        const otherLogin = await login('othercashier', 'tester123');
+        const otherLogin = await login('othercashier', 'Cafe Crew!Table 27');
         expect(otherLogin.status).toBe(200);
 
         await createProduct('TestIdentityDish', 75, 3);
@@ -323,6 +423,221 @@ describe('Orders & stock', () => {
         expect(orderRes.body.tendered).toBe(500);
         expect(orderRes.body.change).toBe(260);
         expect(orderRes.body.items[0].category).toBe('Rice Meals');
+    });
+
+    test('product ID selects the correct item when menu names are duplicated', async () => {
+        const soldOut = await createProduct('TestDuplicateChicken', 80, 0, 'Chicken');
+        const selected = await createProduct('TestDuplicateChicken', 80, 4, 'Rice Meals');
+
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [{
+                    productId: selected._id,
+                    name: selected.name,
+                    category: selected.category,
+                    quantity: 1,
+                    price: selected.price
+                }],
+                total: 80
+            });
+
+        expect(orderRes.status).toBe(201);
+        expect(orderRes.body.items[0].productId).toBe(String(selected._id));
+        expect(Number((await getProductById(selected._id)).stock)).toBe(3);
+        expect(Number((await getProductById(soldOut._id)).stock)).toBe(0);
+
+        const voided = await request(app)
+            .patch(`/api/orders/${orderRes.body._id}/void`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ reason: 'Duplicate-name regression test' });
+        expect(voided.status).toBe(200);
+        expect(Number((await getProductById(selected._id)).stock)).toBe(4);
+        expect(Number((await getProductById(soldOut._id)).stock)).toBe(0);
+    });
+
+    test('product ID reserves and restores only its linked inventory', async () => {
+        const other = await createProduct('TestDuplicateLinkedMenu', 50, 20, 'Coffee');
+        const selected = await createProduct('TestDuplicateLinkedMenu', 50, 2, 'Frappe');
+        const supplyRes = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestDuplicateLinkedSupply',
+                category: 'Test',
+                price: 1,
+                stock: 2,
+                menuProductId: selected._id,
+                unitsPerSale: 1
+            });
+        expect(supplyRes.status).toBe(201);
+
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [{
+                    productId: selected._id,
+                    name: selected.name,
+                    category: selected.category,
+                    quantity: 1,
+                    price: selected.price
+                }],
+                total: 50
+            });
+        expect(orderRes.status).toBe(201);
+
+        let inventoryRes = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(Number(inventoryRes.body.find(item => item.productName === 'TestDuplicateLinkedSupply').stock)).toBe(1);
+        expect(Number((await getProductById(selected._id)).stock)).toBe(1);
+        expect(Number((await getProductById(other._id)).stock)).toBe(20);
+
+        const voided = await request(app)
+            .patch(`/api/orders/${orderRes.body._id}/void`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ reason: 'Duplicate linked-item regression test' });
+        expect(voided.status).toBe(200);
+        inventoryRes = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(Number(inventoryRes.body.find(item => item.productName === 'TestDuplicateLinkedSupply').stock)).toBe(2);
+        expect(Number((await getProductById(selected._id)).stock)).toBe(2);
+        expect(Number((await getProductById(other._id)).stock)).toBe(20);
+    });
+
+    test('legacy queued orders resolve duplicate names by their category', async () => {
+        const other = await createProduct('TestLegacyDuplicate', 45, 5, 'Coffee');
+        const selected = await createProduct('TestLegacyDuplicate', 45, 3, 'Frappe');
+
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [{
+                    name: selected.name,
+                    category: selected.category,
+                    quantity: 1,
+                    price: selected.price
+                }],
+                total: 45
+            });
+
+        expect(orderRes.status).toBe(201);
+        expect(orderRes.body.items[0].productId).toBe(String(selected._id));
+        expect(Number((await getProductById(selected._id)).stock)).toBe(2);
+        expect(Number((await getProductById(other._id)).stock)).toBe(5);
+    });
+
+    test('ambiguous legacy orders are rejected without changing stock', async () => {
+        const first = await createProduct('TestAmbiguousLegacyItem', 55, 4, 'Chicken');
+        const second = await createProduct('TestAmbiguousLegacyItem', 55, 6, 'Chicken');
+
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [{ name: first.name, category: first.category, quantity: 1, price: first.price }],
+                total: 55
+            });
+
+        expect(orderRes.status).toBe(409);
+        expect(orderRes.body.error).toContain('More than one menu item');
+        expect(Number((await getProductById(first._id)).stock)).toBe(4);
+        expect(Number((await getProductById(second._id)).stock)).toBe(6);
+    });
+
+    test('an already-saved offline retry bypasses newly ambiguous product names', async () => {
+        const selected = await createProduct('TestAmbiguousRetryItem', 65, 4, 'Chicken');
+        const other = await createProduct('TestAmbiguousRetryItem', 65, 6, 'Chicken');
+        const first = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                clientOrderId: 'duplicate-product-retry-001',
+                items: [{
+                    productId: selected._id,
+                    name: selected.name,
+                    category: selected.category,
+                    quantity: 1,
+                    price: selected.price
+                }],
+                total: 65
+            });
+        expect(first.status).toBe(201);
+
+        const retry = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                clientOrderId: 'duplicate-product-retry-001',
+                items: [{ name: selected.name, category: selected.category, quantity: 1, price: selected.price }],
+                total: 65
+            });
+
+        expect(retry.status).toBe(200);
+        expect(String(retry.body._id)).toBe(String(first.body._id));
+        expect(Number((await getProductById(selected._id)).stock)).toBe(3);
+        expect(Number((await getProductById(other._id)).stock)).toBe(6);
+    });
+
+    test('concurrent orders cannot sell more than the final available unit', async () => {
+        await createProduct('TestLastUnitRace', 35, 1);
+        const createOrder = clientOrderId => request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                clientOrderId,
+                items: [{ name: 'TestLastUnitRace', quantity: 1, price: 35 }],
+                total: 35
+            });
+
+        const results = await Promise.all([
+            createOrder('last-unit-race-a'),
+            createOrder('last-unit-race-b')
+        ]);
+        expect(results.map(result => result.status).sort()).toEqual([201, 409]);
+        expect(Number((await getProduct('TestLastUnitRace')).stock)).toBe(0);
+    });
+
+    test('concurrent orders cannot oversell the last linked inventory unit', async () => {
+        await createProduct('TestLinkedLastUnit', 45, 1);
+        const product = await getProduct('TestLinkedLastUnit');
+        const linkedSupply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestLinkedLastUnitSupply',
+                category: 'Test',
+                price: 1,
+                stock: 1,
+                menuProductId: product._id,
+                unitsPerSale: 1
+            });
+        expect(linkedSupply.status).toBe(201);
+
+        const createOrder = clientOrderId => request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                clientOrderId,
+                items: [{ name: 'TestLinkedLastUnit', quantity: 1, price: 45 }],
+                total: 45
+            });
+        const results = await Promise.all([
+            createOrder('linked-last-unit-race-a'),
+            createOrder('linked-last-unit-race-b')
+        ]);
+        expect(results.map(result => result.status).sort()).toEqual([201, 409]);
+        const inventory = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const supply = inventory.body.find(item => item.productName === 'TestLinkedLastUnitSupply');
+        expect(Number(supply.stock)).toBe(0);
+        expect(supply.status).toBe('Sold Out');
+        expect(Number((await getProduct('TestLinkedLastUnit')).stock)).toBe(0);
     });
 
     test('gcash orders persist a numeric reference number', async () => {
@@ -414,7 +729,7 @@ describe('Orders & stock', () => {
 });
 
 describe('Waste & stock', () => {
-    test('cashier cannot log waste without manager override PIN', async () => {
+    test('cashier cannot log waste without manager username and password', async () => {
         await createProduct('TestKapeNoAuth', 90, 10);
         const res = await request(app)
             .post('/api/waste')
@@ -424,23 +739,54 @@ describe('Waste & stock', () => {
         expect(res.body.error).toBe('Manager or Admin authorization is required for this action.');
     });
 
-    test('logging waste decrements menu stock with manager override PIN', async () => {
+    test('cashier can log waste with matching manager username and password', async () => {
         await createProduct('TestKape', 90, 10);
 
         const res = await request(app)
             .post('/api/waste')
             .set('Authorization', `Bearer ${cashierToken}`)
-            .send({ productName: 'TestKape', quantity: 3, price: 90, reason: 'Unit Test', managerOverridePin: 'admin123' });
+            .send({
+                productName: 'TestKape',
+                quantity: 3,
+                price: 90,
+                reason: 'Unit Test',
+                managerOverrideUsername: 'admin',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
         expect(res.status).toBe(201);
 
         const product = await getProduct('TestKape');
         expect(Number(product.stock)).toBe(7);
     });
+
+    test('waste authorization rejects cashier credentials even when password matches a manager', async () => {
+        await createProduct('TestKapeWrongManager', 90, 10);
+        const manager = await request(app)
+            .post('/api/users')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ username: 'waste-manager', password: 'Cafe!Demo Table 2026', role: 'Manager' });
+        expect([201, 409]).toContain(manager.status);
+
+        const res = await request(app)
+            .post('/api/waste')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                productName: 'TestKapeWrongManager',
+                quantity: 1,
+                price: 90,
+                reason: 'Unit Test',
+                managerOverrideUsername: 'tester',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe('The Manager or Admin username/password is invalid.');
+        expect(Number((await getProduct('TestKapeWrongManager')).stock)).toBe(10);
+    });
 });
 
 describe('Order void', () => {
-    test('cashier cannot void another cashier order even with override PIN', async () => {
-        const otherLogin = await login('othercashier', 'tester123');
+    test('cashier cannot void another cashier order even with manager authorization', async () => {
+        const otherLogin = await login('othercashier', 'Cafe Crew!Table 27');
         expect(otherLogin.status).toBe(200);
         await createProduct('TestOwnershipDish', 85, 2);
 
@@ -453,13 +799,13 @@ describe('Order void', () => {
         const voidRes = await request(app)
             .patch(`/api/orders/${created.body._id}/void`)
             .set('Authorization', `Bearer ${otherLogin.token}`)
-            .send({ managerOverridePin: 'admin123' });
+            .send({ managerOverrideUsername: 'admin', managerOverridePassword: 'Cafe!Demo Table 2026' });
         expect(voidRes.status).toBe(403);
         expect(voidRes.body.error).toBe('Cashiers can void only their own orders.');
         expect((await getProduct('TestOwnershipDish')).stock).toBe(1);
     });
 
-    test('voiding restores stock, rejects double-void, needs auth and manager override for cashier', async () => {
+    test('voiding restores stock, rejects double-void, and requires manager credentials for cashier', async () => {
         await createProduct('TestHaloHalo', 95, 4);
 
         const created = await request(app)
@@ -475,7 +821,7 @@ describe('Order void', () => {
         const orderId = created.body._id;
         expect(Number((await getProduct('TestHaloHalo')).stock)).toBe(0);
 
-        // Without override PIN, cashier void is rejected
+        // Without manager credentials, cashier void is rejected.
         const noPinRes = await request(app)
             .patch(`/api/orders/${orderId}/void`)
             .set('Authorization', `Bearer ${cashierToken}`)
@@ -486,7 +832,11 @@ describe('Order void', () => {
         const voidRes = await request(app)
             .patch(`/api/orders/${orderId}/void`)
             .set('Authorization', `Bearer ${cashierToken}`)
-            .send({ reason: 'Customer changed mind', managerOverridePin: 'admin123' });
+            .send({
+                reason: 'Customer changed mind',
+                managerOverrideUsername: 'admin',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
         expect(voidRes.status).toBe(200);
         expect(voidRes.body.status).toBe('Voided');
         expect(voidRes.body.voidReason).toBe('Customer changed mind');
@@ -495,13 +845,66 @@ describe('Order void', () => {
         const doubleVoid = await request(app)
             .patch(`/api/orders/${orderId}/void`)
             .set('Authorization', `Bearer ${cashierToken}`)
-            .send({ managerOverridePin: 'admin123' });
+            .send({ managerOverrideUsername: 'admin', managerOverridePassword: 'Cafe!Demo Table 2026' });
         expect(doubleVoid.status).toBe(409);
 
         const noAuth = await request(app)
             .patch(`/api/orders/${orderId}/void`)
             .send({ reason: 'no token' });
         expect(noAuth.status).toBe(401);
+    });
+
+    test('simultaneous void requests restore a sale exactly once', async () => {
+        await createProduct('TestConcurrentVoid', 65, 3);
+        const created = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: 'TestConcurrentVoid', quantity: 1, price: 65 }], total: 65 });
+        expect(created.status).toBe(201);
+
+        const voidOrder = () => request(app)
+            .patch(`/api/orders/${created.body._id}/void`)
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                reason: 'Concurrent test',
+                managerOverrideUsername: 'admin',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
+        const results = await Promise.all([voidOrder(), voidOrder()]);
+        expect(results.map(result => result.status).sort()).toEqual([200, 409]);
+        expect(Number((await getProduct('TestConcurrentVoid')).stock)).toBe(3);
+    });
+
+    test('void audit records the selected manager when accounts share a password', async () => {
+        const manager = await request(app)
+            .post('/api/users')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ username: 'override-manager', password: 'Cafe!Demo Table 2026', role: 'Manager' });
+        expect([201, 409]).toContain(manager.status);
+
+        await createProduct('TestNamedAuthorizer', 65, 3);
+        const created = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: 'TestNamedAuthorizer', quantity: 1, price: 65 }], total: 65 });
+        expect(created.status).toBe(201);
+
+        const voided = await request(app)
+            .patch(`/api/orders/${created.body._id}/void`)
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                managerOverrideUsername: 'override-manager',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
+        expect(voided.status).toBe(200);
+
+        const audit = await request(app)
+            .get('/api/audit?action=order.void&limit=20')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(audit.body.some(entry =>
+            entry.detail.includes(`Order #${voided.body.receiptId}`) &&
+            entry.detail.includes('Authorized by override-manager')
+        )).toBe(true);
     });
 });
 
@@ -546,7 +949,7 @@ describe('Order delete guard', () => {
         const voidRes = await request(app)
             .patch(`/api/orders/${created.body._id}/void`)
             .set('Authorization', `Bearer ${cashierToken}`)
-            .send({ managerOverridePin: 'admin123' });
+            .send({ managerOverrideUsername: 'admin', managerOverridePassword: 'Cafe!Demo Table 2026' });
         expect(voidRes.status).toBe(200);
 
         const del = await request(app)
@@ -576,9 +979,20 @@ describe('Order delete guard', () => {
 
         const refund = await request(app)
             .post(`/api/orders/${created.body._id}/refund`)
-            .set('Authorization', `Bearer ${adminToken}`);
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                reason: 'Duplicate payment',
+                managerOverrideUsername: 'admin',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
         expect(refund.status).toBe(200);
+        expect(refund.body.refundReason).toBe('Duplicate payment');
         expect(Number((await getProduct('TestRefundThenVoid')).stock)).toBe(3);
+
+        const refundAudit = await request(app)
+            .get('/api/audit?action=order.refund&limit=5')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(refundAudit.body.some(entry => entry.detail.includes('Duplicate payment'))).toBe(true);
 
         const voidRes = await request(app)
             .patch(`/api/orders/${created.body._id}/void`)
@@ -638,34 +1052,124 @@ describe('Orders fetch bounds', () => {
 });
 
 describe('Security hardening', () => {
-    test('password change rejects <8 characters → 400', async () => {
+    test('password change rejects seven characters → 400', async () => {
         const res = await request(app)
             .put('/api/auth/password')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ currentPassword: 'admin123', newPassword: 'short' });
+            .send({ currentPassword: 'Cafe!Demo Table 2026', newPassword: 'short!!' });
         expect(res.status).toBe(400);
     });
 
-    test('user create rejects <8 character passwords → 400', async () => {
+    describe('Role boundaries', () => {
+        test('manager roles cannot manage users or audit logs', async () => {
+            const created = await request(app)
+                .post('/api/users')
+                .set('Authorization', `Bearer ${adminToken}`)
+                .send({ username: 'role-manager', password: 'Manager!Cafe Table 27', role: 'Manager' });
+            expect(created.status).toBe(201);
+            const manager = await login('role-manager', 'Manager!Cafe Table 27');
+            expect(manager.status).toBe(200);
+
+            const users = await request(app)
+                .get('/api/users')
+                .set('Authorization', `Bearer ${manager.token}`);
+            const audit = await request(app)
+                .get('/api/audit')
+                .set('Authorization', `Bearer ${manager.token}`);
+            expect(users.status).toBe(403);
+            expect(audit.status).toBe(403);
+        });
+    });
+
+    test('user create rejects seven-character passwords → 400', async () => {
         const res = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'weakuser', password: 'tiny', role: 'Cashier' });
+            .send({ username: 'weakuser', password: 'abcdefg', role: 'Cashier' });
         expect(res.status).toBe(400);
     });
 
-    test('user password reset rejects <8 characters → 400', async () => {
+    test('user password reset rejects seven characters → 400', async () => {
         const created = await request(app)
             .post('/api/users')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ username: 'pwresetuser', password: 'strongpass1', role: 'Cashier' });
+            .send({ username: 'pwresetuser', password: 'Latte!Stock#2026', role: 'Cashier' });
         expect(created.status).toBe(201);
 
         const res = await request(app)
             .put(`/api/users/${created.body._id}`)
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ password: 'tiny' });
+            .send({ password: 'abcdefg' });
         expect(res.status).toBe(400);
+
+        const accepted = await request(app)
+            .put(`/api/users/${created.body._id}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ password: 'new pass' });
+        expect(accepted.status).toBe(200);
+        expect((await login('pwresetuser', 'new pass')).status).toBe(200);
+    });
+
+    test('user creation accepts an eight-character passphrase with spaces', async () => {
+        const res = await request(app)
+            .post('/api/users')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ username: 'eight-char-user', password: 'ab cd ef', role: 'Cashier' });
+        expect(res.status).toBe(201);
+        expect((await login('eight-char-user', 'ab cd ef')).status).toBe(200);
+    });
+
+    test.each([
+        ['a common password', 'Password123!'],
+        ['the username', 'same-user'],
+        ['a password over bcrypt’s byte limit', '😀'.repeat(19)],
+        ['the cafe name', 'mySeason3CafePass']
+    ])('user creation rejects %s', async (_description, password) => {
+        const res = await request(app)
+            .post('/api/users')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ username: 'same-user', password, role: 'Cashier' });
+        expect(res.status).toBe(400);
+    });
+
+    test('self-service password change accepts an eight-character passphrase', async () => {
+        const created = await request(app)
+            .post('/api/users')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ username: 'password-change-user', password: 'Initial phrase 2026', role: 'Cashier' });
+        expect(created.status).toBe(201);
+
+        const userLogin = await login('password-change-user', 'Initial phrase 2026');
+        expect(userLogin.status).toBe(200);
+        const changed = await request(app)
+            .put('/api/auth/password')
+            .set('Authorization', `Bearer ${userLogin.token}`)
+            .send({ currentPassword: 'Initial phrase 2026', newPassword: 'new pass' });
+        expect(changed.status).toBe(200);
+        expect((await login('password-change-user', 'new pass')).status).toBe(200);
+    });
+
+    test('self-service password change supports legacy users with string IDs', async () => {
+        const userId = '6a7e9d3fe22cdf773b129de9';
+        await mongoose.connection.db.collection('users').insertOne({
+            _id: userId,
+            username: 'legacy-id-user',
+            password: await bcrypt.hash('Legacy pass 2026', 10),
+            role: 'Cashier',
+            status: 'Active',
+            date: new Date().toLocaleDateString()
+        });
+
+        const userLogin = await login('legacy-id-user', 'Legacy pass 2026');
+        expect(userLogin.status).toBe(200);
+        const changed = await request(app)
+            .put('/api/auth/password')
+            .set('Authorization', `Bearer ${userLogin.token}`)
+            .send({ currentPassword: 'Legacy pass 2026', newPassword: 'Legacy new 2026' });
+        expect(changed.status).toBe(200);
+        expect((await login('legacy-id-user', 'Legacy new 2026')).status).toBe(200);
+        expect((await mongoose.connection.db.collection('users').findOne({ _id: userId })).password)
+            .not.toBe('Legacy pass 2026');
     });
 
     test('oversized JSON body → 413', async () => {

@@ -216,6 +216,10 @@ async function guardCashierPage() {
 const OFFLINE_QUEUE_KEY = "posOfflineOrders";
 const OFFLINE_WASTE_KEY = "posOfflineWaste";
 const PRODUCTS_CACHE_KEY = "posProductsCache";
+let offlineSyncPromise = null;
+let offlineSyncError = "";
+let offlineSyncErrorIsPermanent = false;
+let offlineSyncRetryTimer = null;
 
 function getOfflineQueue() {
     try {
@@ -234,6 +238,44 @@ function saveOfflineQueue(queue) {
         // Storage full — keep the last 10 orders, drop the oldest.
         localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue.slice(-10)));
     }
+}
+
+function addCachedProductIds(payload) {
+    if (!Array.isArray(payload.items)) return payload;
+    let products = allProducts;
+    if (!products.length) {
+        try {
+            const cached = JSON.parse(localStorage.getItem(PRODUCTS_CACHE_KEY) || "[]");
+            if (Array.isArray(cached)) products = cached;
+        } catch {
+            products = [];
+        }
+    }
+    if (!products.length) return payload;
+
+    let changed = false;
+    const items = payload.items.map(item => {
+        if (String(item.productId || "").trim()) return item;
+        let matches = products.filter(product =>
+            String(product.name || "").trim().toLowerCase() === String(item.name || "").trim().toLowerCase()
+        );
+        if (matches.length > 1 && item.category) {
+            const categoryMatches = matches.filter(product =>
+                String(product.category || "").trim().toLowerCase() === String(item.category).trim().toLowerCase()
+            );
+            if (categoryMatches.length) matches = categoryMatches;
+        }
+        if (matches.length > 1 && Number.isFinite(Number(item.price))) {
+            const priceMatches = matches.filter(product =>
+                Math.abs(Number(product.price) - Number(item.price)) < 0.005
+            );
+            if (priceMatches.length) matches = priceMatches;
+        }
+        if (matches.length !== 1 || !matches[0]._id) return item;
+        changed = true;
+        return { ...item, productId: String(matches[0]._id) };
+    });
+    return changed ? { ...payload, items } : payload;
 }
 
 function getOfflineWasteQueue() {
@@ -271,35 +313,72 @@ function queueOfflineOrder(payload) {
     saveOfflineQueue(queue);
 }
 
-async function flushOfflineOrders() {
+function flushOfflineOrders(manualRetry = false) {
     if (!navigator.onLine) {
-        return;
+        updateOfflineBanner();
+        return Promise.resolve();
     }
+    if (offlineSyncPromise) return offlineSyncPromise;
+
+    if (manualRetry) {
+        offlineSyncError = "";
+        offlineSyncErrorIsPermanent = false;
+        clearTimeout(offlineSyncRetryTimer);
+        offlineSyncRetryTimer = null;
+    } else if (offlineSyncErrorIsPermanent) {
+        return Promise.resolve();
+    }
+
+    offlineSyncPromise = syncOfflineQueues().finally(() => {
+        offlineSyncPromise = null;
+        if (getOfflineQueueCount()) updateOfflineBanner();
+    });
+    updateOfflineBanner();
+    return offlineSyncPromise;
+}
+
+async function syncOfflineQueues() {
     const queue = getOfflineQueue();
     const wasteQueue = getOfflineWasteQueue();
     if (!queue.length && !wasteQueue.length) {
+        offlineSyncError = "";
+        offlineSyncErrorIsPermanent = false;
+        updateOfflineBanner();
         return;
     }
 
     let synced = 0;
     let syncedWaste = 0;
     const remaining = [];
+    let retryableFailure = false;
+    let permanentFailure = false;
 
     for (const payload of queue) {
+        const syncPayload = addCachedProductIds(payload);
         try {
             const response = await apiFetch("/api/orders", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(syncPayload)
             });
             if (response.ok) {
                 synced += 1;
             } else {
-                remaining.push(payload);
+                remaining.push(syncPayload);
+                const errorPayload = await response.json().catch(() => ({}));
+                if (!offlineSyncError) {
+                    offlineSyncError = errorPayload.error || `Order sync failed (HTTP ${response.status}).`;
+                }
+                if (response.status >= 500 || response.status === 408 || response.status === 429) {
+                    retryableFailure = true;
+                } else {
+                    permanentFailure = true;
+                }
             }
         } catch (err) {
-            // Still offline or the server is unreachable — retry next time.
-            remaining.push(payload);
+            remaining.push(syncPayload);
+            retryableFailure = true;
+            if (!offlineSyncError) offlineSyncError = err.message || "The server could not be reached.";
         }
     }
 
@@ -315,14 +394,35 @@ async function flushOfflineOrders() {
                 syncedWaste += 1;
             } else {
                 remainingWaste.push(payload);
+                const errorPayload = await response.json().catch(() => ({}));
+                if (!offlineSyncError) {
+                    offlineSyncError = errorPayload.error || `Waste sync failed (HTTP ${response.status}).`;
+                }
+                if (response.status >= 500 || response.status === 408 || response.status === 429) {
+                    retryableFailure = true;
+                } else {
+                    permanentFailure = true;
+                }
             }
         } catch (err) {
             remainingWaste.push(payload);
+            retryableFailure = true;
+            if (!offlineSyncError) offlineSyncError = err.message || "The server could not be reached.";
         }
     }
 
-    saveOfflineQueue(remaining);
-    saveOfflineWasteQueue(remainingWaste);
+    const queuedDuringSync = getOfflineQueue()
+        .filter(payload => !queue.some(original => original.clientOrderId === payload.clientOrderId));
+    const wasteQueuedDuringSync = getOfflineWasteQueue().slice(wasteQueue.length);
+    saveOfflineQueue([...remaining, ...queuedDuringSync]);
+    saveOfflineWasteQueue([...remainingWaste, ...wasteQueuedDuringSync]);
+
+    if (!getOfflineQueueCount()) {
+        offlineSyncError = "";
+        offlineSyncErrorIsPermanent = false;
+    } else if (permanentFailure) {
+        offlineSyncErrorIsPermanent = true;
+    }
     updateOfflineBanner();
 
     if (synced > 0 || syncedWaste > 0) {
@@ -331,7 +431,14 @@ async function flushOfflineOrders() {
         const parts = [];
         if (synced > 0) parts.push(`${synced} order${synced === 1 ? "" : "s"}`);
         if (syncedWaste > 0) parts.push(`${syncedWaste} waste ${syncedWaste === 1 ? "entry" : "entries"}`);
-        showSyncBanner(`${parts.join(" and ")} synced ✓`);
+        if (!getOfflineQueueCount()) {
+            showSyncBanner(`${parts.join(" and ")} synced ✓`);
+        }
+    }
+
+    if (retryableFailure && !permanentFailure && getOfflineQueueCount()) {
+        clearTimeout(offlineSyncRetryTimer);
+        offlineSyncRetryTimer = setTimeout(() => flushOfflineOrders(), 5000);
     }
 }
 
@@ -360,14 +467,21 @@ function updateOfflineBanner() {
     document.body.style.setProperty("--banner-h", banner.offsetHeight + "px");
     if (text) {
         if (queued > 0) {
-            const cause = navigator.onLine ? "Connection trouble" : "You're offline";
-            text.textContent = `${cause} — ${queued} item${queued === 1 ? "" : "s"} saved and waiting to sync.`;
+            if (offlineSyncPromise) {
+                text.textContent = `Syncing ${queued} saved item${queued === 1 ? "" : "s"}…`;
+            } else if (offlineSyncError) {
+                text.textContent = `Sync needs attention: ${offlineSyncError} ${queued} item${queued === 1 ? "" : "s"} still saved.`;
+            } else {
+                const cause = navigator.onLine ? "Connection trouble" : "You're offline";
+                text.textContent = `${cause} — ${queued} item${queued === 1 ? "" : "s"} saved and waiting to sync.`;
+            }
         } else {
             text.textContent = "You're offline — orders will be saved and synced automatically.";
         }
     }
     if (syncBtn) {
         syncBtn.style.display = queued > 0 ? "" : "none";
+        syncBtn.disabled = Boolean(offlineSyncPromise) || !navigator.onLine;
     }
 }
 
@@ -395,6 +509,8 @@ function showSyncBanner(message) {
 
 function setupOfflineSupport() {
     window.addEventListener("online", () => {
+        offlineSyncError = "";
+        offlineSyncErrorIsPermanent = false;
         updateOfflineBanner();
         flushOfflineOrders();
     });
@@ -406,19 +522,18 @@ function setupOfflineSupport() {
     const syncBtn = document.getElementById("offlineSyncBtn");
     if (syncBtn) {
         syncBtn.addEventListener("click", async () => {
-            syncBtn.disabled = true;
-            await flushOfflineOrders();
-            syncBtn.disabled = false;
+            await flushOfflineOrders(true);
+            updateOfflineBanner();
         });
     }
 
     // Server-down recovery: even while the device stays online, retry the
-    // queue every 30s so orders sync without waiting for a page reload.
+    // queue every 10s so orders sync without waiting for a page reload.
     setInterval(() => {
-        if (navigator.onLine && getOfflineQueueCount() > 0) {
+        if (navigator.onLine && getOfflineQueueCount() > 0 && !offlineSyncErrorIsPermanent) {
             flushOfflineOrders();
         }
-    }, 30000);
+    }, 10000);
 
     updateOfflineBanner();
     // Recovered orders from a previous session sync as soon as we're online.
@@ -725,9 +840,7 @@ function setupCashierControls() {
                 } else {
                     closeCashierProfileDropdown();
                     dropdown.classList.add("show");
-                }
-                if (!wasOpen) {
-                    dismissSeenNotifications();
+                    notificationTrigger.setAttribute("aria-expanded", "true");
                 }
             }
         });
@@ -854,8 +967,8 @@ async function refreshBestSellingCounts() {
         (Array.isArray(orders) ? orders : []).forEach(order => {
             if (order.status !== "Completed") return;
             (order.items || []).forEach(item => {
-                const name = String(item.name || "").trim();
-                if (name) counts[name] = (counts[name] || 0) + Number(item.quantity || 0);
+                const key = bestSellingItemKey(item);
+                if (key) counts[key] = (counts[key] || 0) + Number(item.quantity || 0);
             });
         });
         bestSellingCounts = counts;
@@ -864,12 +977,50 @@ async function refreshBestSellingCounts() {
     }
 }
 
+function bestSellingItemKey(item) {
+    const productId = String(item.productId || item._id || "").trim();
+    if (productId) return `id:${productId}`;
+
+    const name = String(item.name || "").trim().toLowerCase();
+    if (!name) return "";
+    const category = String(item.category || "").trim().toLowerCase();
+    return `legacy:${category}:${name}`;
+}
+
+function getBestSellingCount(product) {
+    const idKey = bestSellingItemKey({ productId: product._id });
+    const legacyKey = bestSellingItemKey({ name: product.name, category: product.category });
+    return (bestSellingCounts[idKey] || 0) + (bestSellingCounts[legacyKey] || 0);
+}
+
+function getTopSellingProducts(products) {
+    const winners = new Map();
+    products.forEach(product => {
+        const category = String(product.category || "").trim();
+        if (!category) return;
+        const categoryKey = category.toLowerCase();
+        const current = winners.get(categoryKey);
+        const soldCount = getBestSellingCount(product);
+        const currentSoldCount = current ? getBestSellingCount(current) : -1;
+        if (!current
+            || soldCount > currentSoldCount
+            || (soldCount === currentSoldCount && productIsSoldOut(current) && !productIsSoldOut(product))) {
+            winners.set(categoryKey, product);
+        }
+    });
+    return [...winners.values()].sort((a, b) =>
+        getBestSellingCount(b) - getBestSellingCount(a)
+        || String(a.category).localeCompare(String(b.category))
+    );
+}
+
 /* ==========================================================================
    Cashier notifications — low stock / out of stock / newly added items
    ========================================================================== */
 
 let cashierNotificationState = {
     seenIds: new Set(),
+    pendingNewIds: new Set(),
     initialized: false,
     lastLowStockCount: 0
 };
@@ -898,20 +1049,27 @@ function syncCashierNotifications() {
     const currentIds = new Set(allProducts.map(product => product._id));
 
     const lowStockItems = allProducts.filter(product => {
-        const stock = getComputedProductStock(product);
+        const stock = productStock(product);
         return isCashierNotificationSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+    }).sort((a, b) => {
+        const soldOutDifference = Number(isCashierNotificationSoldOut(b)) - Number(isCashierNotificationSoldOut(a));
+        if (soldOutDifference) return soldOutDifference;
+        const stockDifference = productStock(a) - productStock(b);
+        return stockDifference || String(a.name || "").localeCompare(String(b.name || ""));
     });
     const newItems = [];
 
     if (state.initialized) {
         allProducts.forEach(product => {
             if (!seenIds.has(product._id) &&
-                !isCashierNotificationSoldOut(product, getComputedProductStock(product))) {
-                newItems.push(product);
+                !isCashierNotificationSoldOut(product, productStock(product))) {
+                state.pendingNewIds.add(String(product._id));
             }
         });
     }
 
+    state.pendingNewIds = new Set([...state.pendingNewIds].filter(id => currentIds.has(id)));
+    newItems.push(...allProducts.filter(product => state.pendingNewIds.has(String(product._id))));
     state.seenIds = new Set(currentIds);
     state.initialized = true;
     saveSeenProductIds();
@@ -928,38 +1086,38 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
 
     const entries = [];
 
-    newItems.forEach(product => {
-        entries.push({
-            cls: "notification-item-success",
-            icon: "fa-circle-plus",
-            title: `New item — ${product.name}`,
-            sub: `${product.category || "Uncategorized"} · ₱${Number(product.price || 0).toFixed(2)}`
-        });
-    });
-
     lowStockItems.forEach(product => {
-        if (newItems.some(newItem => newItem._id === product._id)) {
-            return; // already shown as a new item
-        }
-        const stock = getComputedProductStock(product);
+        const stock = productStock(product);
         const soldOut = isCashierNotificationSoldOut(product, stock);
         entries.push({
+            productId: product._id,
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
-            sub: `${stock} left · threshold ${Number(product.lowStockThreshold ?? 10)}`
+            sub: `${soldOut ? "Out of stock" : `${stock} available`} · threshold ${Number(product.lowStockThreshold ?? 10)} · Tap to view item`
+        });
+    });
+
+    newItems.forEach(product => {
+        entries.push({
+            productId: product._id,
+            cls: "notification-item-success",
+            icon: "fa-circle-plus",
+            title: `New item — ${product.name}`,
+            sub: `${product.category || "Uncategorized"} · ₱${Number(product.price || 0).toFixed(2)} · Tap to view item`
         });
     });
 
     panel.innerHTML = entries.length
         ? entries.map(entry => `
-            <div class="notification-item ${entry.cls}">
+            <button type="button" class="notification-item ${entry.cls}" data-product-id="${escapeHtml(entry.productId)}"
+                aria-label="${escapeHtml(entry.title)}. Open menu item.">
                 <i class="fa-solid ${entry.icon}"></i>
                 <div>
                     <strong>${escapeHtml(entry.title)}</strong>
                     <span>${escapeHtml(entry.sub)}</span>
                 </div>
-            </div>
+            </button>
         `).join("")
         : `<div class="notification-item">
                 <i class="fa-solid fa-circle-check"></i>
@@ -968,6 +1126,30 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
                     <span>No low-stock alerts right now</span>
                 </div>
             </div>`;
+
+    if (!panel.dataset.notificationActionsBound) {
+        panel.dataset.notificationActionsBound = "true";
+        panel.addEventListener("click", event => {
+            const notification = event.target.closest(".notification-item[data-product-id]");
+            if (!notification) return;
+            const product = allProducts.find(item => String(item._id) === notification.dataset.productId);
+            if (!product) return;
+
+            dismissSeenNotifications(notification.dataset.productId);
+            closeCashierNotificationDropdown();
+            activeCategory = "All";
+            const searchInput = document.getElementById("searchInput");
+            if (searchInput) searchInput.value = product.name;
+            displayCategoryItems("All", product.name, false);
+
+            const grid = document.getElementById("menuGrid");
+            if (grid) {
+                const targetButton = Array.from(grid.querySelectorAll("[data-product-id]"))
+                    .find(button => button.dataset.productId === notification.dataset.productId);
+                targetButton?.closest(".food-card")?.scrollIntoView({ block: "center", behavior: "smooth" });
+            }
+        });
+    }
 }
 
 function updateCashierNotificationBadge(count) {
@@ -998,15 +1180,12 @@ function updateCashierNotificationBadge(count) {
     cashierNotificationState.lastLowStockCount = count;
 }
 
-function dismissSeenNotifications() {
-    // Mark current products as seen so "new item" alerts don't repeat.
-    cashierNotificationState.seenIds = new Set(allProducts.map(product => product._id));
-    saveSeenProductIds();
-
-    // Re-render immediately so the panel + badge reflect only real alerts.
+function dismissSeenNotifications(productId) {
+    if (productId) cashierNotificationState.pendingNewIds.delete(String(productId));
     const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
-    renderCashierNotificationPanel(lowStockItems, []);
-    updateCashierNotificationBadge(lowStockItems.length);
+    const newItems = allProducts.filter(product => cashierNotificationState.pendingNewIds.has(String(product._id)));
+    renderCashierNotificationPanel(lowStockItems, newItems);
+    updateCashierNotificationBadge(lowStockItems.length + newItems.length);
 }
 
 /* ==========================================================================
@@ -1094,6 +1273,7 @@ function showCashierOrderDetail(orderId) {
     }
 
     const isRefunded = order.status === "Refunded";
+    const isVoided = order.status === "Voided";
 
     detail.innerHTML = `
         <div class="history-detail-head">
@@ -1104,7 +1284,13 @@ function showCashierOrderDetail(orderId) {
             <div class="row"><span>Customer</span><strong>${escapeHtml(order.customer)}</strong></div>
             <div class="row"><span>Mode</span><strong>${escapeHtml(order.mode || "Dine In")}</strong></div>
             <div class="row"><span>Payment</span><strong>${escapeHtml(order.paymentMethod || "Cash")}</strong></div>
-            <div class="row"><span>Status</span><strong>${isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : escapeHtml(order.status || "Completed")}</strong></div>
+            <div class="row"><span>Status</span><strong>${isVoided ? `<span class="history-void-badge">VOIDED</span>` : isRefunded ? `<span class="history-refund-badge">REFUNDED</span>` : escapeHtml(order.status || "Completed")}</strong></div>
+            ${isVoided && order.voidedBy ? `<div class="row"><span>Voided by</span><strong>${escapeHtml(order.voidedBy)}</strong></div>` : ""}
+            ${isVoided && order.voidedAt ? `<div class="row"><span>Voided at</span><strong>${new Date(order.voidedAt).toLocaleString()}</strong></div>` : ""}
+            ${isVoided && order.voidReason ? `<div class="row"><span>Reason</span><strong>${escapeHtml(order.voidReason)}</strong></div>` : ""}
+            ${isRefunded && order.refundedBy ? `<div class="row"><span>Refunded by</span><strong>${escapeHtml(order.refundedBy)}</strong></div>` : ""}
+            ${isRefunded && order.refundedAt ? `<div class="row"><span>Refunded at</span><strong>${new Date(order.refundedAt).toLocaleString()}</strong></div>` : ""}
+            ${isRefunded && order.refundReason ? `<div class="row"><span>Reason</span><strong>${escapeHtml(order.refundReason)}</strong></div>` : ""}
             ${order.tableNo ? `<div class="row"><span>Table</span><strong>${escapeHtml(order.tableNo)}</strong></div>` : ""}
         </div>
         <div class="history-items">
@@ -1149,22 +1335,36 @@ function requestOrderRefund(orderId) {
         iconClass: "danger",
         primaryLabel: "Refund Order",
         bodyHtml: `<p class="pos-modal-note">Are you sure you want to refund this order?</p>
-            <p class="pos-modal-note"><strong>#${escapeHtml(order.receiptId)}</strong> · ₱${Number(order.total || 0).toFixed(2)}</p>`
+            <p class="pos-modal-note"><strong>#${escapeHtml(order.receiptId)}</strong> · ₱${Number(order.total || 0).toFixed(2)}</p>
+            <label class="pos-modal-field">
+                <span>Reason for refund</span>
+                <textarea id="refundReasonInput" rows="3" maxlength="300" placeholder="Explain why this order is being refunded"></textarea>
+            </label>`
     }).then(confirmed => {
         if (confirmed) {
-            requestManagerOverride("this refund").then(pin => {
-                if (pin !== null) fetchRefundOrder(orderId, pin);
+            const reason = String(document.getElementById("refundReasonInput")?.value || "").trim();
+            if (!reason) {
+                showPosAlert({
+                    title: "Reason required",
+                    icon: "fa-circle-exclamation",
+                    iconClass: "danger",
+                    bodyHtml: `<p class="pos-modal-note">Enter a reason for the refund so it can be recorded in the audit history.</p>`
+                });
+                return;
+            }
+            requestManagerOverride("this refund").then(override => {
+                if (override !== null) fetchRefundOrder(orderId, override, reason);
             });
         }
     });
 }
 
-async function fetchRefundOrder(orderId, managerOverridePin = "") {
+async function fetchRefundOrder(orderId, managerOverride = {}, reason = "") {
     try {
         const response = await apiFetch(`/api/orders/${orderId}/refund`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ managerOverridePin })
+            body: JSON.stringify({ ...managerOverride, reason })
         });
         if (!response.ok) {
             const data = await response.json().catch(() => ({}));
@@ -1186,6 +1386,66 @@ async function fetchRefundOrder(orderId, managerOverridePin = "") {
         playSound("error");
         showPosAlert({
             title: "Refund Failed",
+            icon: "fa-circle-exclamation",
+            iconClass: "danger",
+            bodyHtml: `<p class="pos-modal-note">${escapeHtml(err.message)}</p>`
+        });
+    }
+}
+
+function requestOrderVoid(orderId) {
+    const order = cashierOrders.find(o => o._id === orderId);
+    if (!order || order.status === "Voided" || order.status === "Refunded") {
+        return;
+    }
+
+    showPosConfirm({
+        title: "Void Order",
+        icon: "fa-ban",
+        iconClass: "danger",
+        primaryLabel: "Void Order",
+        bodyHtml: `
+            <p class="pos-modal-note">Voiding <strong>#${escapeHtml(order.receiptId)}</strong> (₱${Number(order.total || 0).toFixed(2)}). Menu stock will be restored. This cannot be undone.</p>
+            <label class="pos-modal-field">
+                <span>Reason (optional)</span>
+                <textarea id="voidReasonInput" rows="3" placeholder="e.g. Customer changed their mind..."></textarea>
+            </label>`
+    }).then(confirmed => {
+        if (!confirmed) return;
+        const input = document.getElementById("voidReasonInput");
+        requestManagerOverride("this void").then(managerOverride => {
+            if (managerOverride !== null) {
+                fetchVoidOrder(orderId, input ? input.value : "", managerOverride);
+            }
+        });
+    });
+}
+
+async function fetchVoidOrder(orderId, reason, managerOverride = {}) {
+    try {
+        const response = await apiFetch(`/api/orders/${orderId}/void`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reason, ...managerOverride })
+        });
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new Error(data.error || "Failed to void the order.");
+        }
+        playSound("success");
+        const detail = document.getElementById("historyDetail");
+        if (detail) detail.classList.remove("show");
+        showPosAlert({
+            title: "Order Voided",
+            icon: "fa-ban",
+            iconClass: "danger",
+            bodyHtml: `<p class="pos-modal-note">The order was voided and menu stock was restored.</p>`
+        });
+        loadCashierHistory();
+    } catch (err) {
+        playSound("error");
+        showPosAlert({
+            title: "Void Failed",
             icon: "fa-circle-exclamation",
             iconClass: "danger",
             bodyHtml: `<p class="pos-modal-note">${escapeHtml(err.message)}</p>`
@@ -1215,7 +1475,7 @@ function renderCategoryTabs() {
     tabContainer.innerHTML = displayTabs.length
         ? displayTabs.map(category => {
             const count = category === "Best Selling Item"
-                ? allProducts.length
+                ? getTopSellingProducts(allProducts).length
                 : allProducts.filter(product => product.category === category).length;
             return `
                 <div class="tab-item ${category === activeCategory ? "active" : ""}" data-category="${escapeHtml(category)}">
@@ -1284,11 +1544,11 @@ function productIsLowStock(product) {
     return !productIsSoldOut(product) && productStock(product) <= Number(product.lowStockThreshold ?? 10);
 }
 
-function isCashierNotificationSoldOut(product, stock = getComputedProductStock(product)) {
+function isCashierNotificationSoldOut(product, stock = productStock(product)) {
     return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
 }
 
-function displayCategoryItems(category, searchTerm = "", animate = true) {
+function displayCategoryItems(category, searchTerm = "", animate = true, preserveScroll = false) {
     activeCategory = category;
     renderCategoryTabs();
 
@@ -1296,20 +1556,22 @@ function displayCategoryItems(category, searchTerm = "", animate = true) {
     if (!grid) {
         return;
     }
+    const previousScrollTop = preserveScroll ? grid.scrollTop : 0;
 
     const normalizedSearch = searchTerm.trim().toLowerCase();
-    const products = allProducts.filter(product => {
-        const matchesCategory = category === "Best Selling Item" || category === "All" || !category || product.category === category;
-        const matchesSearch = !normalizedSearch
-            || product.name.toLowerCase().includes(normalizedSearch)
-            || (product.category || "").toLowerCase().includes(normalizedSearch)
-            || (product.status || "").toLowerCase().includes(normalizedSearch);
+    const categoryProducts = allProducts.filter(product =>
+        category === "Best Selling Item" || category === "All" || !category || product.category === category
+    );
+    let products = category === "Best Selling Item"
+        ? getTopSellingProducts(categoryProducts)
+        : categoryProducts;
+    products = products.filter(product => !normalizedSearch
+        || product.name.toLowerCase().includes(normalizedSearch)
+        || (product.category || "").toLowerCase().includes(normalizedSearch)
+        || (product.status || "").toLowerCase().includes(normalizedSearch));
 
-        return matchesCategory && matchesSearch;
-    });
-
-    if (category === "Best Selling Item" || category === "All") {
-        const soldRank = item => bestSellingCounts[item.name] || 0;
+    if (category === "All") {
+        const soldRank = item => getBestSellingCount(item);
         products.sort((a, b) => {
             const delta = soldRank(b) - soldRank(a);
             if (delta !== 0) return delta;
@@ -1322,7 +1584,9 @@ function displayCategoryItems(category, searchTerm = "", animate = true) {
     // Card-by-card transition: new cards unfold one by one immediately
     // (Android-style staggered list) — for category switches, search typing
     // and first load alike. No wait for old cards.
-    grid.scrollTop = 0;
+    if (!preserveScroll) {
+        grid.scrollTop = 0;
+    }
 
     function renderGrid() {
         grid.innerHTML = products.length
@@ -1359,11 +1623,14 @@ function displayCategoryItems(category, searchTerm = "", animate = true) {
     }
 
     renderGrid();
+    if (preserveScroll) {
+        grid.scrollTop = previousScrollTop;
+    }
 }
 
 function refreshCartStockDisplay() {
     const searchInput = document.getElementById("searchInput");
-    displayCategoryItems(activeCategory, searchInput ? searchInput.value : "", false);
+    displayCategoryItems(activeCategory, searchInput ? searchInput.value : "", false, true);
 }
 
 function createPlaceholderImage(label) {
@@ -1440,7 +1707,7 @@ function renderCart() {
                 </div>
                 <div class="qty-control-pill">
                     <button type="button" class="qty-btn" data-cart-action="decrease" data-cart-index="${cart.indexOf(item)}">-</button>
-                    <span class="qty-number">${item.quantity}</span>
+                    <input type="number" class="qty-number" min="1" step="1" inputmode="numeric" value="${item.quantity}" data-cart-quantity="${cart.indexOf(item)}" aria-label="Quantity for ${escapeHtml(item.name)}" title="Enter quantity">
                     <button type="button" class="qty-btn" data-cart-action="increase" data-cart-index="${cart.indexOf(item)}">+</button>
                 </div>
                 <button type="button" class="remove-item-btn" data-cart-action="remove" data-cart-index="${cart.indexOf(item)}" aria-label="Remove ${escapeHtml(item.name)}" title="Remove item">
@@ -1499,6 +1766,15 @@ function renderCart() {
                 if (action === "increase") changeQuantity(index, 1);
                 if (action === "decrease") changeQuantity(index, -1);
                 if (action === "remove") removeCartItem(index);
+            });
+        });
+        container.querySelectorAll("[data-cart-quantity]").forEach(input => {
+            input.addEventListener("change", () => setCartQuantity(Number(input.dataset.cartQuantity), input.value));
+            input.addEventListener("keydown", event => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    input.blur();
+                }
             });
         });
     });
@@ -1828,6 +2104,36 @@ function changeQuantity(index, delta) {
     refreshCartStockDisplay();
 }
 
+function setCartQuantity(index, rawQuantity) {
+    const item = cart[index];
+    if (!item) return;
+
+    const quantity = Number(rawQuantity);
+    if (!Number.isInteger(quantity) || quantity < 1) {
+        renderCart();
+        return;
+    }
+
+    const product = allProducts.find(p => String(p._id) === String(item._id));
+    const maxQuantity = product ? item.quantity + productStock(product) : Infinity;
+    if (quantity > maxQuantity) {
+        showPosAlert({
+            title: "Stock Limit Reached",
+            icon: "fa-circle-exclamation",
+            iconClass: "danger",
+            bodyHtml: `<p class="pos-modal-note">Only ${maxQuantity} ${maxQuantity === 1 ? "unit is" : "units are"} available for ${escapeHtml(item.name)}.</p>`
+        });
+        renderCart();
+        return;
+    }
+
+    if (quantity === item.quantity) return;
+    item.quantity = quantity;
+    playSound("qty");
+    renderCart();
+    refreshCartStockDisplay();
+}
+
 function removeCartItem(index) {
     cart.splice(index, 1);
     playSound("remove");
@@ -1916,6 +2222,7 @@ async function submitOrder() {
         clientOrderId,
         date: new Date().toISOString(),
         items: cart.map(item => ({
+            productId: String(item._id),
             name: item.name,
             category: item.category || "",
             quantity: item.quantity,
@@ -1973,7 +2280,8 @@ async function submitOrder() {
 
         const createdOrder = await response.json();
         (createdOrder.items || payload.items).forEach(item => {
-            bestSellingCounts[item.name] = (bestSellingCounts[item.name] || 0) + Number(item.quantity || 0);
+            const key = bestSellingItemKey(item);
+            if (key) bestSellingCounts[key] = (bestSellingCounts[key] || 0) + Number(item.quantity || 0);
         });
         playSound("success");
         let receiptPrintFailed = false;
@@ -2158,29 +2466,29 @@ function groupOrderItemsByStation(order) {
     }
 
     return {
-        kitchen: kitchen.length ? kitchen : allItems,
+        kitchen,
         barista
     };
 }
 
 function buildKotHtml(order, settings) {
     const { kitchen, barista } = groupOrderItemsByStation(order);
-    const renderItems = items => items.map(item => `
+    const renderStationItems = items => items.map(item => `
         <div class="print-line kot-line"><span>${escapeHtml(item.name)}</span><strong>× ${Number(item.quantity || 0)}</strong></div>
     `).join("");
-    const kitchenHtml = renderItems(kitchen);
-    const baristaHtml = renderItems(barista);
+    const kitchenHtml = renderStationItems(kitchen);
+    const baristaHtml = renderStationItems(barista);
     return `
         <div class="print-cut-line">------ CUT HERE ------</div>
         <div class="print-receipt print-kot${settings.width === "58" ? " thermal-58" : ""}">
-            <div class="kot-title">*** KITCHEN ORDER ***</div>
+            ${kitchen.length ? '<div class="kot-title">*** KITCHEN ORDER ***</div>' : ""}
             <div class="print-meta">
                 <div><span>Receipt</span><strong>${escapeHtml(order.receiptId || "")}</strong></div>
                 <div><span>${escapeHtml(order.mode || "Dine In")}</span><strong>${escapeHtml(order.tableNo || "")}</strong></div>
                 <div><span>Customer</span><strong>${escapeHtml(order.customer || "Walk-in Customer")}</strong></div>
                 <div><span>Time</span><strong>${new Date(order.date || Date.now()).toLocaleTimeString()}</strong></div>
             </div>
-            <div class="print-items kot-items">${kitchenHtml || '<div class="print-line kot-line"><span>—</span><strong>× 0</strong></div>'}</div>
+            ${kitchenHtml ? `<div class="print-items kot-items">${kitchenHtml}</div>` : ""}
             ${baristaHtml ? `
                 <div class="kot-title" style="margin-top: 10px;">*** BARISTA ORDER ***</div>
                 <div class="print-items kot-items">${baristaHtml}</div>
@@ -2193,7 +2501,6 @@ function buildKotText(order) {
     const line = "--------------------------------";
     const { kitchen, barista } = groupOrderItemsByStation(order);
     const meta = [
-        "*** KITCHEN ORDER ***",
         "Receipt: " + (order.receiptId || ""),
         (order.mode || "Dine In") + (order.tableNo ? "  Table: " + order.tableNo : ""),
         "Customer: " + (order.customer || "Walk-in Customer"),
@@ -2207,13 +2514,11 @@ function buildKotText(order) {
         const pad = Math.max(2, 30 - left.length - right.length);
         return left + " ".repeat(pad) + right;
     };
-    const kitchenItems = kitchen.map(formatItem);
-    const baristaItems = barista.map(formatItem);
+    const formatItems = items => items.map(formatItem);
 
-    const sections = [meta.concat(line, kitchenItems)];
-    if (baristaItems.length) {
-        sections.push(["", "*** BARISTA ORDER ***"].concat(baristaItems));
-    }
+    const sections = [];
+    if (kitchen.length) sections.push(["*** KITCHEN ORDER ***"].concat(meta, line, formatItems(kitchen)));
+    if (barista.length) sections.push(["*** BARISTA ORDER ***"].concat(meta, line, formatItems(barista)));
     const foot = ["", line, "   MAKE IT FRESH!", "", "", "", ""];
     return sections.flat().concat(foot).join("\n");
 }
@@ -2536,10 +2841,11 @@ function getPosRole() {
 
 function setupManagerOverrideModal() {
     const modal = document.getElementById("managerOverrideModal");
-    const pinInput = document.getElementById("managerOverridePin");
+    const usernameInput = document.getElementById("managerOverrideUsername");
+    const passwordInput = document.getElementById("managerOverridePassword");
     const cancelBtn = document.getElementById("managerOverrideCancelBtn");
     const submitBtn = document.getElementById("managerOverrideSubmitBtn");
-    if (!modal || !pinInput || !cancelBtn || !submitBtn) return;
+    if (!modal || !usernameInput || !passwordInput || !cancelBtn || !submitBtn) return;
 
     const close = () => {
         if (modal._resolve) {
@@ -2548,28 +2854,39 @@ function setupManagerOverrideModal() {
             resolve(null);
         }
         modal.classList.remove("show");
-        pinInput.value = "";
+        usernameInput.value = "";
+        passwordInput.value = "";
     };
     cancelBtn.addEventListener("click", close);
-    submitBtn.addEventListener("click", () => {
-        const pin = pinInput.value.trim();
-        if (!pin) return;
+    const submit = () => {
+        const username = usernameInput.value.trim();
+        const password = passwordInput.value;
+        if (!username || !password) return;
         const resolve = modal._resolve;
         modal._resolve = null;
-        resolve(pin);
+        resolve({
+            managerOverrideUsername: username,
+            managerOverridePassword: password
+        });
         close();
-    });
+    };
+    submitBtn.addEventListener("click", submit);
+    [usernameInput, passwordInput].forEach(input =>
+        input.addEventListener("keydown", event => {
+            if (event.key === "Enter") submit();
+        })
+    );
 }
 
 function requestManagerOverride(action) {
-    if (["Admin", "Manager"].includes(getPosRole())) return Promise.resolve("");
+    if (["Admin", "Manager"].includes(getPosRole())) return Promise.resolve({});
     const modal = document.getElementById("managerOverrideModal");
     const message = document.getElementById("managerOverrideMessage");
-    const pinInput = document.getElementById("managerOverridePin");
-    if (!modal || !pinInput) return Promise.resolve(null);
+    const usernameInput = document.getElementById("managerOverrideUsername");
+    if (!modal || !usernameInput) return Promise.resolve(null);
     if (message) message.textContent = `A Manager or Admin must authorize ${action}.`;
     modal.classList.add("show");
-    pinInput.focus();
+    requestAnimationFrame(() => usernameInput.focus());
     return new Promise(resolve => {
         modal._resolve = resolve;
     });
@@ -2834,9 +3151,9 @@ function setupWasteLogForm() {
                 reason: reasonSelect ? reasonSelect.value : "Other"
             };
             try {
-                const managerOverridePin = await requestManagerOverride("logging food waste");
-                if (managerOverridePin === null) return;
-                payload.managerOverridePin = managerOverridePin;
+                const managerOverride = await requestManagerOverride("logging food waste");
+                if (managerOverride === null) return;
+                Object.assign(payload, managerOverride);
                 const response = await apiFetch("/api/waste", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -2862,7 +3179,8 @@ function setupWasteLogForm() {
                     });
                     return;
                 }
-                delete payload.managerOverridePin;
+                delete payload.managerOverrideUsername;
+                delete payload.managerOverridePassword;
                 queueOfflineWaste(payload);
                 updateOfflineBanner();
                 showPosAlert({
@@ -2880,6 +3198,8 @@ function setupWasteLogForm() {
 function closeCashierNotificationDropdown() {
     const dropdown = document.getElementById("notificationDropdown");
     if (dropdown) dropdown.classList.remove("show");
+    const trigger = document.getElementById("notificationTrigger");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
 }
 
 function closeCashierProfileDropdown() {

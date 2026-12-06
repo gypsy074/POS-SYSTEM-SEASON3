@@ -11,6 +11,22 @@ let inventorySearch = "";
 let inventoryFilterCategory = "";
 let inventoryFilterStatus = "";
 let inventoryPage = 1;
+let pendingInventoryNotificationId = "";
+
+function prepareInventoryNotification(itemId) {
+    pendingInventoryNotificationId = String(itemId);
+    inventorySearch = "";
+    inventoryFilterCategory = "";
+    inventoryFilterStatus = "";
+    const searchInput = document.getElementById("invSearch");
+    const categorySelect = document.getElementById("invFilterCategory");
+    const statusSelect = document.getElementById("invFilterStatus");
+    const categoryLabel = document.querySelector("#invFilterCategoryDropdown .category-dropdown-value");
+    if (searchInput) searchInput.value = "";
+    if (categorySelect) categorySelect.value = "";
+    if (statusSelect) statusSelect.value = "";
+    if (categoryLabel) categoryLabel.textContent = "All Categories";
+}
 
 // ── Setup ──────────────────────────────────────────────────────────────────
 
@@ -599,6 +615,10 @@ function renderInventoryTable(items) {
         if (inventoryFilterStatus && item.status !== inventoryFilterStatus) return false;
         return true;
     });
+    if (pendingInventoryNotificationId) {
+        const targetIndex = filtered.findIndex(item => String(item._id) === pendingInventoryNotificationId);
+        if (targetIndex >= 0) inventoryPage = Math.floor(targetIndex / ADMIN_PAGE_SIZE) + 1;
+    }
 
     const statsEls = {
         value: document.getElementById("invStatValue"),
@@ -648,7 +668,7 @@ function renderInventoryTable(items) {
         }).join(" ");
 
         return `
-        <tr data-inventory-id="${item._id}">
+        <tr data-inventory-id="${escapeHtml(item._id)}"${String(item._id) === pendingInventoryNotificationId ? ' class="notification-target-row"' : ""}>
             <td>${escapeHtml(item.productName)}</td>
             <td>${escapeHtml(item.category)}</td>
             <td>₱${Number(item.price).toFixed(2)}</td>
@@ -673,4 +693,10 @@ function renderInventoryTable(items) {
         inventoryPage = page;
         renderInventoryTable(allInventory);
     });
+    if (pendingInventoryNotificationId) {
+        const targetRow = Array.from(tbody.querySelectorAll("tr[data-inventory-id]"))
+            .find(row => row.dataset.inventoryId === pendingInventoryNotificationId);
+        pendingInventoryNotificationId = "";
+        if (targetRow) targetRow.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
 }
