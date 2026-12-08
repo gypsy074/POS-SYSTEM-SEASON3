@@ -21,19 +21,33 @@ let cartDrawerExpanded = false;
 const PRINT_SETTINGS_KEY = "posPrintSettings";
 const DEFAULT_PRINT_SETTINGS = { mode: "dialog", width: "58", url: "http://127.0.0.1:8080", kot: true };
 
-// Senior/PWD discount state — 20% off drinks only, requires the SC/PWD ID +
-// customer name (server re-validates and recomputes every amount).
-let seniorDiscountActive = false;
-const SENIOR_DISCOUNT_RATE = 0.2;
+// Checkout discount and tax policy are loaded from authenticated reference APIs.
+let checkoutDiscountActive = false;
+let checkoutDiscountReferences = [];
+let checkoutTaxPolicy = { vatRate: 12, pricesVatInclusive: true, maxEligibleItemsPerId: 1 };
+let selectedCheckoutDiscount = null;
+let checkoutPricingReady = false;
+let checkoutPricingLoadPromise = null;
+let lastCheckoutDiscountAlert = "";
+
+function getDefaultCheckoutDiscountReferences() {
+    return ["Senior Citizen", "PWD"].map(discountName => ({
+        _id: discountName,
+        discountName,
+        discountType: "percentage",
+        discountValue: 20,
+        isVatExempt: true,
+        requiresIdAndName: true,
+        applicableScope: "all_items",
+        categoryNames: [],
+        maxItemsPerId: 1,
+        status: "Active"
+    }));
+}
 
 function isDrinkItem(item) {
     const category = String(item && (item.category || item.productCategory || "")).trim().toLowerCase();
     return category.includes("drink") || category.includes("beverage") || category.includes("juice") || category.includes("coffee") || category.includes("tea") || category.includes("cold") || category.includes("milk") || category.includes("frappe");
-}
-
-function isFoodItem(item) {
-    const category = String(item && (item.category || item.productCategory || "")).trim().toLowerCase();
-    return category.includes("food") || category.includes("meal") || category.includes("rice") || category.includes("pasta") || category.includes("snack") || category.includes("burger") || category.includes("sandwich");
 }
 
 function normalizeInventoryScore(stock, minStock, maxStock) {
@@ -65,24 +79,182 @@ function cartSubtotal() {
     return cart.reduce((sum, item) => sum + (Number(item.price || 0) * item.quantity), 0);
 }
 
-function cartDiscountableSubtotal() {
-    const drinkItems = cart.filter(isDrinkItem);
-    const foodItems = cart.filter(isFoodItem);
-    const topDrink = drinkItems.sort((a, b) => (Number(b.price || 0) * Number(b.quantity || 0)) - (Number(a.price || 0) * Number(a.quantity || 0)))[0];
-    const topFood = foodItems.sort((a, b) => (Number(b.price || 0) * Number(b.quantity || 0)) - (Number(a.price || 0) * Number(a.quantity || 0)))[0];
-    if (!topDrink) return 0;
-    const drinkValue = Number(topDrink.price || 0) * Number(topDrink.quantity || 0);
-    const foodValue = topFood ? Number(topFood.price || 0) * Number(topFood.quantity || 0) : 0;
-    return drinkValue + foodValue;
+function parseDiscountLines(inputId) {
+    const raw = document.getElementById(inputId)?.value || "";
+    return raw.split(/[\n,;]+/).map(value => value.trim()).filter(Boolean);
+}
+
+function isCheckoutDiscountEligible(item, discount = selectedCheckoutDiscount) {
+    if (!discount || discount.applicableScope === "all_items") return true;
+    const allowed = (discount.categoryNames || []).map(name => String(name).trim().toLowerCase());
+    return allowed.includes(String(item.category || item.productCategory || "").trim().toLowerCase());
+}
+
+function getCheckoutDiscountAllocation(items, discount) {
+    const allocations = new Map();
+    if (!discount) return { allocations, eligibleUnits: 0, excluded: [] };
+    const eligible = items.map((item, index) => ({ item, index }))
+        .filter(({ item }) => isCheckoutDiscountEligible(item, discount));
+    const eligibleUnits = eligible.reduce((sum, { item }) => sum + Math.max(0, Number(item.quantity) || 0), 0);
+    const idCount = discount.requiresIdAndName ? parseDiscountLines("discountIdsInput").length : 1;
+    const maxPerId = Number(discount.maxItemsPerId) || Number(checkoutTaxPolicy.maxEligibleItemsPerId) || 1;
+    let remaining = Math.min(100000, maxPerId * idCount);
+    for (const { item, index } of eligible.sort((a, b) =>
+        Number(b.item.price || 0) - Number(a.item.price || 0) || a.index - b.index)) {
+        const quantity = Math.max(0, Number(item.quantity) || 0);
+        const allocated = Math.min(quantity, remaining);
+        allocations.set(index, allocated);
+        remaining -= allocated;
+        if (remaining <= 0) break;
+    }
+
+    const excluded = items.flatMap((item, index) => {
+        const quantity = Math.max(0, Number(item.quantity) || 0);
+        if (!isCheckoutDiscountEligible(item, discount)) {
+            return [{ name: item.name, quantity, reason: `${item.category || "Uncategorized"} is not an eligible category` }];
+        }
+        const notDiscounted = quantity - (allocations.get(index) || 0);
+        if (notDiscounted <= 0) return [];
+        return [{ name: item.name, quantity: notDiscounted, reason: "the per-ID eligible item limit was reached" }];
+    });
+    return { allocations, eligibleUnits, excluded };
+}
+
+function showCheckoutDiscountExclusions(discount = selectedCheckoutDiscount) {
+    if (!discount || !cart.length || (discount.requiresIdAndName && !parseDiscountLines("discountIdsInput").length)) return;
+    const { excluded } = getCheckoutDiscountAllocation(cart, discount);
+    if (!excluded.length) {
+        lastCheckoutDiscountAlert = "";
+        return;
+    }
+    const message = excluded.map(item =>
+        `${item.name}${item.quantity > 1 ? ` × ${item.quantity}` : ""} — ${item.reason}`
+    ).join("; ");
+    const signature = `${discount._id}:${message}`;
+    if (signature === lastCheckoutDiscountAlert) return;
+    lastCheckoutDiscountAlert = signature;
+    void showPosAlert({
+        title: "Some Items Were Not Discounted",
+        icon: "fa-circle-exclamation",
+        iconClass: "warning",
+        bodyHtml: `<p class="pos-modal-note">${escapeHtml(message)}</p>`
+    });
+}
+
+function calculateCheckoutBreakdown(items = cart, discount = selectedCheckoutDiscount) {
+    const vatRate = Number(checkoutTaxPolicy.vatRate) || 0;
+    const vatMultiplier = 1 + vatRate / 100;
+    const vatInclusive = checkoutTaxPolicy.pricesVatInclusive !== false;
+    const subtotal = items.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0), 0);
+    let discountAmount = 0;
+    let lessVat = 0;
+    let vatExemptSales = 0;
+    let vatableSales = 0;
+    let vatAmount = 0;
+    let total = 0;
+
+    const { allocations: discountedUnits } = getCheckoutDiscountAllocation(items, discount);
+    const eligibleGross = items.reduce((sum, item, index) =>
+        sum + Number(item.price || 0) * (discountedUnits.get(index) || 0), 0);
+
+    if (discount?.isVatExempt) {
+        let eligibleBase = 0;
+        items.forEach((item, index) => {
+            const unitPrice = Number(item.price || 0);
+            const quantity = Number(item.quantity || 0);
+            const discountedCount = discountedUnits.get(index) || 0;
+            const exemptGross = unitPrice * discountedCount;
+            const regularGross = unitPrice * (quantity - discountedCount);
+            const exemptBase = vatInclusive ? exemptGross / vatMultiplier : exemptGross;
+            eligibleBase += exemptBase;
+            vatExemptSales += exemptBase;
+            lessVat += exemptGross - exemptBase;
+            if (vatInclusive) {
+                const regularBase = regularGross / vatMultiplier;
+                vatableSales += regularBase;
+                vatAmount += regularGross - regularBase;
+                total += regularGross;
+            } else {
+                vatableSales += regularGross;
+                vatAmount += regularGross * vatRate / 100;
+                total += regularGross * vatMultiplier;
+            }
+        });
+        discountAmount = discount.discountType === "percentage"
+            ? eligibleBase * Number(discount.discountValue || 0) / 100
+            : Math.min(eligibleBase, Number(discount.discountValue || 0));
+        total += eligibleBase - discountAmount;
+    } else {
+        if (discount) {
+            discountAmount = discount.discountType === "percentage"
+                ? eligibleGross * Number(discount.discountValue || 0) / 100
+                : Math.min(eligibleGross, Number(discount.discountValue || 0));
+        }
+        items.forEach((item, index) => {
+            const lineGross = Number(item.price || 0) * Number(item.quantity || 0);
+            const discountableGross = Number(item.price || 0) * (discountedUnits.get(index) || 0);
+            const lineDiscount = discount && eligibleGross > 0 && discountableGross > 0
+                ? discountAmount * discountableGross / eligibleGross
+                : 0;
+            const discountedGross = Math.max(0, lineGross - lineDiscount);
+            if (vatInclusive) {
+                const base = discountedGross / vatMultiplier;
+                vatableSales += base;
+                vatAmount += discountedGross - base;
+                total += discountedGross;
+            } else {
+                vatableSales += discountedGross;
+                vatAmount += discountedGross * vatRate / 100;
+                total += discountedGross * vatMultiplier;
+            }
+        });
+    }
+
+    const round2 = value => Math.round((value + Number.EPSILON) * 100) / 100;
+    return {
+        subtotal: round2(subtotal),
+        discountAmount: round2(discountAmount),
+        lessVat: round2(lessVat),
+        vatExemptSales: round2(vatExemptSales),
+        vatableSales: round2(vatableSales),
+        vatAmount: round2(vatAmount),
+        vatRate,
+        total: round2(total)
+    };
 }
 
 function cartDiscountAmount() {
-    if (!seniorDiscountActive) return 0;
-    return Math.round(cartDiscountableSubtotal() * SENIOR_DISCOUNT_RATE * 100) / 100;
+    return calculateCheckoutBreakdown().discountAmount;
 }
 
 function cartOrderTotal() {
-    return Math.round((cartSubtotal() - cartDiscountAmount()) * 100) / 100;
+    return calculateCheckoutBreakdown().total;
+}
+
+function checkoutBreakdownMarkup(breakdown, order = {}) {
+    const hasTaxBreakdown = ["vatableSales", "vatAmount", "vatExemptSales", "lessVat", "vatRate"]
+        .some(key => breakdown[key] !== undefined || order[key] !== undefined);
+    const discountName = String(order.discountType || "");
+    const discountIds = Array.isArray(order.discountIds)
+        ? order.discountIds
+        : String(order.discountId || "").split(",").map(value => value.trim()).filter(Boolean);
+    const customerNames = Array.isArray(order.discountCustomerNames)
+        ? order.discountCustomerNames
+        : String(order.discountName || "").split(",").map(value => value.trim()).filter(Boolean);
+    const needsIdentity = Boolean(order.discountIds?.length || order.discountId);
+    return `
+        ${hasTaxBreakdown ? `
+            <div class="row"><span>VATable Sales</span><strong>₱${Number(breakdown.vatableSales ?? order.vatableSales ?? 0).toFixed(2)}</strong></div>
+            <div class="row"><span>${Number(breakdown.vatRate ?? order.vatRate ?? checkoutTaxPolicy.vatRate)}% VAT Amount</span><strong>₱${Number(breakdown.vatAmount ?? order.vatAmount ?? 0).toFixed(2)}</strong></div>
+            <div class="row"><span>VAT-Exempt Sales</span><strong>₱${Number(breakdown.vatExemptSales ?? order.vatExemptSales ?? 0).toFixed(2)}</strong></div>
+            ${Number(breakdown.lessVat ?? order.lessVat ?? 0) > 0 ? `<div class="row"><span>Less: VAT</span><strong>−₱${Number(breakdown.lessVat ?? order.lessVat).toFixed(2)}</strong></div>` : ""}
+        ` : ""}
+        ${discountName ? `
+            <div class="row"><span>Less: ${escapeHtml(discountName)}</span><strong>−₱${Number(breakdown.discountAmount ?? order.discountAmount ?? 0).toFixed(2)}</strong></div>
+            ${needsIdentity ? `<div class="row"><span>ID Number(s)</span><strong>${escapeHtml(discountIds.join(", ") || order.discountId || "")}</strong></div>
+                <div class="row"><span>Customer Name(s)</span><strong>${escapeHtml(customerNames.join(", ") || order.discountName || "")}</strong></div>` : ""}
+        ` : ""}
+    `;
 }
 
 function getPrintSettings() {
@@ -113,7 +285,8 @@ document.addEventListener("DOMContentLoaded", () => {
     setupQuickTenderChips();
     setupCalculatorModal();
     setupManagerOverrideModal();
-    setupSeniorDiscount();
+    setupCheckoutDiscount();
+    loadCheckoutPricing();
     setupCartDrawer();
     setupCashierDarkMode();
     setupServerStatus();
@@ -150,7 +323,7 @@ function apiFetch(path, options = {}) {
         headers["Authorization"] = `Bearer ${token}`;
     }
 
-    const fetchOptions = /^\/api\/(orders|products|inventory|waste)(?:\/|\?|$)/.test(path)
+    const fetchOptions = /^\/api\/(orders|products|inventory|waste|reference|settings\/tax-discounts)(?:\/|\?|$)/.test(path)
         ? { cache: "no-store", ...options, headers }
         : { ...options, headers };
     return fetch(`${API_BASE_URL}${path}`, fetchOptions).then(response => {
@@ -1021,6 +1194,7 @@ function getTopSellingProducts(products) {
 let cashierNotificationState = {
     seenIds: new Set(),
     pendingNewIds: new Set(),
+    replenishmentNotifications: [],
     initialized: false,
     lastLowStockCount: 0
 };
@@ -1075,7 +1249,7 @@ function syncCashierNotifications() {
     saveSeenProductIds();
 
     renderCashierNotificationPanel(lowStockItems, newItems);
-    updateCashierNotificationBadge(lowStockItems.length + newItems.length);
+    updateCashierNotificationBadge(lowStockItems.length + newItems.length + state.replenishmentNotifications.length);
 }
 
 function renderCashierNotificationPanel(lowStockItems, newItems) {
@@ -1108,16 +1282,30 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         });
     });
 
+    cashierNotificationState.replenishmentNotifications.forEach(notification => {
+        entries.unshift({
+            eventId: notification.id,
+            productId: notification.productId,
+            inventoryId: notification.inventoryId || notification.itemId,
+            cls: "notification-item-warning",
+            icon: "fa-boxes-stacked",
+            title: notification.title,
+            sub: notification.body
+        });
+    });
+
     panel.innerHTML = entries.length
         ? entries.map(entry => `
-            <button type="button" class="notification-item ${entry.cls}" data-product-id="${escapeHtml(entry.productId)}"
-                aria-label="${escapeHtml(entry.title)}. Open menu item.">
-                <i class="fa-solid ${entry.icon}"></i>
-                <div>
-                    <strong>${escapeHtml(entry.title)}</strong>
-                    <span>${escapeHtml(entry.sub)}</span>
-                </div>
-            </button>
+            <div class="notification-alert-row">
+                <button type="button" class="notification-item ${entry.cls}" ${entry.productId ? `data-product-id="${escapeHtml(entry.productId)}"` : ""}
+                    ${entry.inventoryId ? `data-inventory-id="${escapeHtml(entry.inventoryId)}"` : ""}
+                    ${entry.eventId ? `data-replenishment-event-id="${escapeHtml(entry.eventId)}"` : ""}
+                    aria-label="${escapeHtml(entry.title)}">
+                    <i class="fa-solid ${entry.icon}"></i>
+                    <div><strong>${escapeHtml(entry.title)}</strong><span>${escapeHtml(entry.sub)}</span></div>
+                </button>
+                ${entry.inventoryId ? `<a class="notification-replenish-action" href="../ADMIN/admin.html?focusInventory=${encodeURIComponent(entry.inventoryId)}&amp;receiveStock=1">Replenish</a>` : ""}
+            </div>
         `).join("")
         : `<div class="notification-item">
                 <i class="fa-solid fa-circle-check"></i>
@@ -1126,12 +1314,19 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
                     <span>No low-stock alerts right now</span>
                 </div>
             </div>`;
+    window.syncDesktopAlertPermissionUi?.(panel);
 
     if (!panel.dataset.notificationActionsBound) {
         panel.dataset.notificationActionsBound = "true";
         panel.addEventListener("click", event => {
             const notification = event.target.closest(".notification-item[data-product-id]");
             if (!notification) return;
+            if (notification.dataset.replenishmentEventId) {
+                cashierNotificationState.replenishmentNotifications =
+                    cashierNotificationState.replenishmentNotifications.filter(item =>
+                        String(item.id) !== notification.dataset.replenishmentEventId
+                    );
+            }
             const product = allProducts.find(item => String(item._id) === notification.dataset.productId);
             if (!product) return;
 
@@ -1180,12 +1375,23 @@ function updateCashierNotificationBadge(count) {
     cashierNotificationState.lastLowStockCount = count;
 }
 
+window.addEventListener("pos:replenishment", event => {
+    const notification = event.detail;
+    if (!notification?.id || cashierNotificationState.replenishmentNotifications.some(item => item.id === notification.id)) return;
+    cashierNotificationState.replenishmentNotifications.unshift(notification);
+    cashierNotificationState.replenishmentNotifications =
+        cashierNotificationState.replenishmentNotifications.slice(0, 10);
+    syncCashierNotifications();
+});
+
 function dismissSeenNotifications(productId) {
     if (productId) cashierNotificationState.pendingNewIds.delete(String(productId));
     const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
     const newItems = allProducts.filter(product => cashierNotificationState.pendingNewIds.has(String(product._id)));
     renderCashierNotificationPanel(lowStockItems, newItems);
-    updateCashierNotificationBadge(lowStockItems.length + newItems.length);
+    updateCashierNotificationBadge(
+        lowStockItems.length + newItems.length + cashierNotificationState.replenishmentNotifications.length
+    );
 }
 
 /* ==========================================================================
@@ -1788,21 +1994,21 @@ function renderCart() {
         const discount = cartDiscountAmount();
         drawerFoot.innerHTML = cart.length ? `
             <div class="cart-drawer-subtotal"><span>Subtotal</span><strong>₱${subtotal.toFixed(2)}</strong></div>
-            ${seniorDiscountActive && discount > 0 ? `<div class="cart-drawer-discount"><span>Senior Discount (20%)</span><strong>−₱${discount.toFixed(2)}</strong></div>` : ""}
+            ${checkoutDiscountActive && discount > 0 ? `<div class="cart-drawer-discount"><span>${escapeHtml(selectedCheckoutDiscount?.discountName || "Discount")}</span><strong>−₱${discount.toFixed(2)}</strong></div>` : ""}
             <div class="cart-drawer-total"><span>Total</span><strong>₱${total.toFixed(2)}</strong></div>
         ` : "";
     }
 
-    const seniorChip = document.getElementById("seniorDiscountChip");
-    if (seniorChip) {
-        seniorChip.classList.toggle("active", seniorDiscountActive);
+    const discountChip = document.getElementById("checkoutDiscountChip");
+    if (discountChip) {
+        discountChip.classList.toggle("active", checkoutDiscountActive);
     }
 
     const discountSummary = document.getElementById("discountSummary");
     const discountLabel = document.getElementById("discountAmountLabel");
     if (discountSummary && discountLabel) {
         const amount = cartDiscountAmount();
-        discountSummary.classList.toggle("hidden", !seniorDiscountActive || amount <= 0);
+        discountSummary.classList.toggle("hidden", !checkoutDiscountActive || amount <= 0);
         discountLabel.textContent = `−₱${amount.toFixed(2)}`;
     }
 
@@ -1815,6 +2021,15 @@ function setupSwipeSubmit() {
     if (!placeOrderBtn) return;
 
     placeOrderBtn.addEventListener("click", async () => {
+        if (!checkoutPricingReady) {
+            showPosAlert({
+                title: "Checkout policy unavailable",
+                icon: "fa-circle-exclamation",
+                iconClass: "danger",
+                bodyHtml: '<p class="pos-modal-error-text">Tax and discount settings have not loaded. Reconnect and retry before completing this order.</p>'
+            });
+            return;
+        }
         if (!cart.length) {
             showPosAlert({
                 title: "Empty Cart",
@@ -1832,7 +2047,7 @@ function updateSwipeSummary() {
     const placeOrderBtn = document.getElementById("placeOrderBtn");
     const total = cartOrderTotal();
     if (placeOrderBtn) {
-        placeOrderBtn.disabled = !cart.length;
+        placeOrderBtn.disabled = !cart.length || !checkoutPricingReady;
         placeOrderBtn.textContent = cart.length
             ? `Place Order • ${selectedPayment.toUpperCase()} • ₱${total.toFixed(2)}`
             : "Place Order";
@@ -2008,63 +2223,159 @@ function setupCalculatorModal() {
     }
 }
 
-function setupSeniorDiscount() {
-    const chip = document.getElementById("seniorDiscountChip");
-    const panel = document.getElementById("seniorDiscountPanel");
+function renderCheckoutDiscountOptions() {
+    const select = document.getElementById("checkoutDiscountSelect");
+    if (!select) return;
+    const selectedId = select.value;
+    select.innerHTML = '<option value="">No discount</option>' + checkoutDiscountReferences.map(discount => `
+        <option value="${escapeHtml(discount._id)}">${escapeHtml(discount.discountName)} · ${
+            discount.discountType === "percentage" ? `${Number(discount.discountValue)}%` : `₱${Number(discount.discountValue).toFixed(2)}`
+        }</option>
+    `).join("");
+    if (checkoutDiscountReferences.some(discount => String(discount._id) === selectedId)) select.value = selectedId;
+}
+
+function loadCheckoutPricing() {
+    if (checkoutPricingReady) return Promise.resolve();
+    if (checkoutPricingLoadPromise) return checkoutPricingLoadPromise;
+    checkoutPricingLoadPromise = (async () => {
+      try {
+        const [discountResponse, policyResponse] = await Promise.all([
+            apiFetch("/api/reference/discounts"),
+            apiFetch("/api/settings/tax-discounts")
+        ]);
+        if (!discountResponse.ok || !policyResponse.ok) {
+            const failed = !discountResponse.ok ? discountResponse : policyResponse;
+            const payload = await failed.json().catch(() => null);
+            throw new Error(payload?.error || "Failed to load checkout tax and discount policy.");
+        }
+        const discountPayload = await discountResponse.json();
+        checkoutDiscountReferences = Array.isArray(discountPayload) && discountPayload.length
+            ? discountPayload
+            : getDefaultCheckoutDiscountReferences();
+        checkoutTaxPolicy = await policyResponse.json();
+        localStorage.setItem("posCheckoutDiscountReferences", JSON.stringify(checkoutDiscountReferences));
+        localStorage.setItem("posCheckoutTaxPolicy", JSON.stringify(checkoutTaxPolicy));
+        checkoutPricingReady = true;
+        renderCheckoutDiscountOptions();
+        renderCart();
+      } catch (err) {
+        console.error("Checkout policy load failed:", err);
+        try {
+            const cachedDiscounts = JSON.parse(localStorage.getItem("posCheckoutDiscountReferences") || "null");
+            const cachedPolicy = JSON.parse(localStorage.getItem("posCheckoutTaxPolicy") || "null");
+            if (Array.isArray(cachedDiscounts) && cachedPolicy && Number.isFinite(Number(cachedPolicy.vatRate))) {
+                checkoutDiscountReferences = cachedDiscounts.length
+                    ? cachedDiscounts
+                    : getDefaultCheckoutDiscountReferences();
+                checkoutTaxPolicy = cachedPolicy;
+                checkoutPricingReady = true;
+                renderCheckoutDiscountOptions();
+                renderCart();
+                showToast("Using the last saved tax and discount policy while offline. The server will revalidate new orders.", "warning");
+                return;
+            }
+        } catch (cacheError) {
+            console.error("Cached checkout policy is invalid:", cacheError);
+        }
+        checkoutPricingReady = false;
+        showToast(`Checkout tax and discount settings are unavailable: ${err.message}`, "error");
+      } finally {
+        checkoutPricingLoadPromise = null;
+      }
+    })();
+    return checkoutPricingLoadPromise;
+}
+
+function setupCheckoutDiscount() {
+    const chip = document.getElementById("checkoutDiscountChip");
+    const panel = document.getElementById("checkoutDiscountPanel");
     if (chip) {
         chip.addEventListener("click", () => {
             const expanded = panel && !panel.classList.contains("hidden");
             if (panel) panel.classList.toggle("hidden", expanded);
             chip.setAttribute("aria-expanded", String(!expanded));
+            if (!expanded && !checkoutPricingReady) void loadCheckoutPricing();
         });
     }
 
-    const toggle = document.getElementById("seniorDiscountToggle");
-    const fields = document.getElementById("seniorDiscountFields");
-    if (!toggle) return;
-
-    toggle.addEventListener("change", () => {
-        seniorDiscountActive = toggle.checked;
-        if (fields) fields.classList.toggle("hidden", !toggle.checked);
-        if (!toggle.checked) {
-            const idInput = document.getElementById("seniorIdInput");
-            const nameInput = document.getElementById("seniorNameInput");
-            if (idInput) idInput.value = "";
-            if (nameInput) nameInput.value = "";
-        }
-        playSound("qty");
-        resetChangeCalculator();
-        renderCart();
-    });
-
-    const idInput = document.getElementById("seniorIdInput");
-    const nameInput = document.getElementById("seniorNameInput");
-    [idInput, nameInput].forEach(input => {
-        if (!input) return;
-        input.addEventListener("input", () => {
+    const select = document.getElementById("checkoutDiscountSelect");
+    const fields = document.getElementById("checkoutDiscountFields");
+    if (select) {
+        select.addEventListener("change", () => {
+            const nextDiscount = checkoutDiscountReferences.find(discount => String(discount._id) === select.value) || null;
+            if (nextDiscount && cart.length
+                && getCheckoutDiscountAllocation(cart, nextDiscount).eligibleUnits <= 0) {
+                select.value = "";
+                selectedCheckoutDiscount = null;
+                checkoutDiscountActive = false;
+                fields?.classList.add("hidden");
+                chip?.classList.remove("active");
+                const message = `Discount Not Applicable: None of the items in this order are eligible for ${nextDiscount.discountName}.`;
+                void showPosAlert({
+                    title: "Discount Not Applicable",
+                    icon: "fa-circle-exclamation",
+                    iconClass: "warning",
+                    bodyHtml: `<p class="pos-modal-note">${escapeHtml(message)}</p>`
+                });
+                renderCart();
+                return;
+            }
+            selectedCheckoutDiscount = nextDiscount;
+            checkoutDiscountActive = Boolean(selectedCheckoutDiscount);
+            lastCheckoutDiscountAlert = "";
+            const requiresIds = Boolean(selectedCheckoutDiscount?.requiresIdAndName);
+            if (fields) fields.classList.toggle("hidden", !requiresIds);
+            const idsInput = document.getElementById("discountIdsInput");
+            const namesInput = document.getElementById("discountCustomerNamesInput");
+            if (!requiresIds) {
+                if (idsInput) idsInput.value = "";
+                if (namesInput) namesInput.value = "";
+            }
+            const label = document.getElementById("checkoutDiscountLabel");
+            if (label) label.textContent = selectedCheckoutDiscount?.discountName || "Discount";
+            const summaryLabel = document.getElementById("discountSummaryLabel");
+            if (summaryLabel) summaryLabel.textContent = selectedCheckoutDiscount?.discountName || "Discount";
+            chip?.classList.toggle("active", Boolean(selectedCheckoutDiscount));
+            resetChangeCalculator();
+            renderCart();
+            showCheckoutDiscountExclusions();
+        });
+    }
+    ["discountIdsInput", "discountCustomerNamesInput"].forEach(id => {
+        document.getElementById(id)?.addEventListener("input", () => {
             renderCart();
             updateChangeCalculator();
         });
     });
+    document.getElementById("discountIdsInput")?.addEventListener("change", () => {
+        lastCheckoutDiscountAlert = "";
+        showCheckoutDiscountExclusions();
+    });
 }
 
-function resetSeniorDiscount() {
-    seniorDiscountActive = false;
-    const chip = document.getElementById("seniorDiscountChip");
-    const panel = document.getElementById("seniorDiscountPanel");
-    const toggle = document.getElementById("seniorDiscountToggle");
-    const fields = document.getElementById("seniorDiscountFields");
-    const idInput = document.getElementById("seniorIdInput");
-    const nameInput = document.getElementById("seniorNameInput");
+function resetCheckoutDiscount() {
+    checkoutDiscountActive = false;
+    selectedCheckoutDiscount = null;
+    const chip = document.getElementById("checkoutDiscountChip");
+    const panel = document.getElementById("checkoutDiscountPanel");
+    const select = document.getElementById("checkoutDiscountSelect");
+    const fields = document.getElementById("checkoutDiscountFields");
+    const idsInput = document.getElementById("discountIdsInput");
+    const namesInput = document.getElementById("discountCustomerNamesInput");
     if (chip) {
         chip.setAttribute("aria-expanded", "false");
         chip.classList.remove("active");
     }
     if (panel) panel.classList.add("hidden");
-    if (toggle) toggle.checked = false;
+    if (select) select.value = "";
     if (fields) fields.classList.add("hidden");
-    if (idInput) idInput.value = "";
-    if (nameInput) nameInput.value = "";
+    if (idsInput) idsInput.value = "";
+    if (namesInput) namesInput.value = "";
+    const label = document.getElementById("checkoutDiscountLabel");
+    if (label) label.textContent = "Discount";
+    const summaryLabel = document.getElementById("discountSummaryLabel");
+    if (summaryLabel) summaryLabel.textContent = "Discount";
 }
 
 function resetChangeCalculator() {
@@ -2184,18 +2495,23 @@ async function submitOrder() {
         }
     }
 
-    // Senior discount guard: the SC/PWD ID and customer name are required.
-    const seniorIdInput = document.getElementById("seniorIdInput");
-    const seniorNameInput = document.getElementById("seniorNameInput");
-    const seniorId = seniorIdInput ? seniorIdInput.value.trim() : "";
-    const seniorName = seniorNameInput ? seniorNameInput.value.trim() : "";
-    if (seniorDiscountActive && (!seniorId || !seniorName)) {
+    const discountIds = selectedCheckoutDiscount?.requiresIdAndName
+        ? parseDiscountLines("discountIdsInput")
+        : [];
+    const discountCustomerNames = selectedCheckoutDiscount?.requiresIdAndName
+        ? parseDiscountLines("discountCustomerNamesInput")
+        : [];
+    if (selectedCheckoutDiscount?.requiresIdAndName &&
+        (!discountIds.length || discountIds.length !== discountCustomerNames.length
+            || discountIds.some(value => value.length > 40)
+            || discountCustomerNames.some(value => !value || value.length > 80)
+            || new Set(discountIds.map(value => value.toLowerCase())).size !== discountIds.length)) {
         playSound("error");
         await showPosAlert({
-            title: "Senior discount details missing",
+            title: "Discount details missing",
             icon: "fa-id-card",
             iconClass: "danger",
-            bodyHtml: '<p class="pos-modal-error-text">Enter the SC/PWD ID and the customer\'s name to apply the 20% Senior discount.</p>',
+            bodyHtml: '<p class="pos-modal-error-text">Enter one unique ID number and matching customer name per line. Each value must fit the allowed length.</p>',
             buttonLabel: "OK"
         });
         return;
@@ -2210,6 +2526,7 @@ async function submitOrder() {
     // Idempotency key: unique per order, stable across sync retries so the
     // backend never saves the same order twice.
     const clientOrderId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const checkoutBreakdown = calculateCheckoutBreakdown();
 
     const payload = {
         customer: customer || "Walk-in Customer",
@@ -2228,13 +2545,16 @@ async function submitOrder() {
             quantity: item.quantity,
             price: Number(item.price || 0)
         })),
-        total: cartOrderTotal(),
-        discountType: seniorDiscountActive ? "Senior" : "",
-        discountId: seniorDiscountActive ? seniorId : "",
-        discountName: seniorDiscountActive ? seniorName : "",
+        total: checkoutBreakdown.total,
+        discountReferenceId: selectedCheckoutDiscount?._id || "",
+        discountType: selectedCheckoutDiscount?.discountName || "",
+        discountIds,
+        discountCustomerNames,
+        discountId: discountIds.join(", "),
+        discountName: discountCustomerNames.join(", "),
         tendered: selectedPayment === "cash" ? tenderedAmount : 0,
         change: selectedPayment === "cash"
-            ? Math.max(0, tenderedAmount - cartOrderTotal())
+            ? Math.max(0, tenderedAmount - checkoutBreakdown.total)
             : 0
     };
 
@@ -2257,10 +2577,15 @@ async function submitOrder() {
                     <div class="row"><span>Payment</span><strong>${selectedPayment.toUpperCase()}</strong></div>
                     ${selectedPayment === "gcash" && gcashReferenceNo ? `<div class="row"><span>Reference</span><strong>${escapeHtml(gcashReferenceNo)}</strong></div>` : ""}
                     <div class="row"><span>Cashier</span><strong>${escapeHtml(getCashierName())}</strong></div>
-                    ${seniorDiscountActive ? `
-                    <div class="row"><span>Subtotal</span><strong>₱${cartSubtotal().toFixed(2)}</strong></div>
-                    <div class="row"><span>Senior Discount (20%)</span><strong>−₱${cartDiscountAmount().toFixed(2)}</strong></div>` : ""}
-                    <div class="pos-modal-total"><span>Total</span><span>₱${Number(payload.total).toFixed(2)}</span></div>
+                    <div class="row"><span>Subtotal</span><strong>₱${checkoutBreakdown.subtotal.toFixed(2)}</strong></div>
+                    ${checkoutBreakdownMarkup(checkoutBreakdown, {
+                        discountType: selectedCheckoutDiscount?.discountName || "",
+                        discountIds,
+                        discountCustomerNames,
+                        discountId: discountIds.join(", "),
+                        discountName: discountCustomerNames.join(", ")
+                    })}
+                    <div class="pos-modal-total"><span>Total Amount Due</span><span>₱${Number(payload.total).toFixed(2)}</span></div>
                 </div>`,
             primaryLabel: "Place Order",
             secondaryLabel: "Cancel"
@@ -2307,11 +2632,9 @@ async function submitOrder() {
                     <div class="row"><span>Customer</span><strong>${escapeHtml(payload.customer)}</strong></div>
                     <div class="row"><span>Payment</span><strong>${selectedPayment.toUpperCase()}</strong></div>
                     ${selectedPayment === "gcash" && createdOrder.referenceNo ? `<div class="row"><span>Reference</span><strong>${escapeHtml(createdOrder.referenceNo)}</strong></div>` : ""}
-                    ${createdOrder.discountType ? `
                     <div class="row"><span>Subtotal</span><strong>₱${Number(createdOrder.subtotal ?? payload.total).toFixed(2)}</strong></div>
-                    <div class="row"><span>Senior Discount</span><strong>−₱${Number(createdOrder.discountAmount || 0).toFixed(2)}</strong></div>
-                    <div class="row"><span>SC/PWD ID</span><strong>${escapeHtml(createdOrder.discountId || "")}</strong></div>` : ""}
-                    <div class="row"><span>Total</span><strong>₱${Number(createdOrder.total ?? payload.total).toFixed(2)}</strong></div>
+                    ${checkoutBreakdownMarkup(createdOrder, createdOrder)}
+                    <div class="row"><span>Total Amount Due</span><strong>₱${Number(createdOrder.total ?? payload.total).toFixed(2)}</strong></div>
                     ${changeGiven}
                 </div>
                 ${receiptPrintFailed ? '<p class="pos-modal-note">The order was placed, but the receipt could not be prepared. You can print it from order history.</p>' : ""}
@@ -2408,18 +2731,17 @@ function printReceipt(order) {
             </div>
             <div class="print-items">${items}</div>
             <div class="print-total">
-                ${order.discountType ? `
-                <div><span>Subtotal</span><strong>₱${Number(order.subtotal || order.total || 0).toFixed(2)}</strong></div>
-                <div><span>Senior Discount (20%)</span><strong>−₱${Number(order.discountAmount || 0).toFixed(2)}</strong></div>` : ""}
-                <div><span>Total</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
+                <div><span>Subtotal</span><strong>₱${Number(order.subtotal ?? order.total ?? 0).toFixed(2)}</strong></div>
+                ${checkoutBreakdownMarkup(order, order)}
+                <div><span>Total Amount Due</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
                 ${String(order.paymentMethod || "").toLowerCase().includes("cash") ? `
                 <div><span>Tendered</span><strong>₱${Number(order.tendered ?? 0).toFixed(2)}</strong></div>
                 <div><span>Change</span><strong>₱${Number(order.change ?? 0).toFixed(2)}</strong></div>` : ""}
             </div>
-            ${order.discountType ? `
+            ${order.discountIds?.length || order.discountId ? `
             <div class="print-senior">
-                <div>SC/PWD ID: ${escapeHtml(order.discountId || "")}</div>
-                <div>Name: ${escapeHtml(order.discountName || "")}</div>
+                <div>ID Number(s): ${escapeHtml((order.discountIds || []).join(", ") || order.discountId || "")}</div>
+                <div>Customer Name(s): ${escapeHtml((order.discountCustomerNames || []).join(", ") || order.discountName || "")}</div>
                 <div class="print-signature-line">Signature over printed name</div>
             </div>` : ""}
             <div class="print-foot">Thank you for your order!<br>Please come again.</div>
@@ -2529,6 +2851,27 @@ function buildKotText(order) {
 // Bluetooth thermal printer. Plain text is used because 58 mm thermal
 // printers commonly garble unicode symbols, so prices use the "P" prefix.
 
+function receiptBreakdownLines(order) {
+    const lines = ["SUBTOTAL               P" + Number(order.subtotal ?? order.total ?? 0).toFixed(2)];
+    const hasTaxBreakdown = ["vatableSales", "vatAmount", "vatExemptSales", "lessVat", "vatRate"]
+        .some(key => order[key] !== undefined);
+    if (hasTaxBreakdown) {
+        lines.push("VATABLE SALES          P" + Number(order.vatableSales || 0).toFixed(2));
+        lines.push(Number(order.vatRate || 0) + "% VAT AMOUNT          P" + Number(order.vatAmount || 0).toFixed(2));
+        lines.push("VAT-EXEMPT SALES       P" + Number(order.vatExemptSales || 0).toFixed(2));
+        if (Number(order.lessVat || 0) > 0) lines.push("LESS VAT              -P" + Number(order.lessVat).toFixed(2));
+    }
+    if (order.discountType) {
+        lines.push(String(order.discountType).toUpperCase() + "             -P" + Number(order.discountAmount || 0).toFixed(2));
+        const ids = Array.isArray(order.discountIds) ? order.discountIds : String(order.discountId || "").split(",").filter(Boolean);
+        const names = Array.isArray(order.discountCustomerNames) ? order.discountCustomerNames : String(order.discountName || "").split(",").filter(Boolean);
+        if (ids.length) lines.push("ID NUMBER(S): " + ids.join(", "));
+        if (names.length) lines.push("CUSTOMER NAME(S): " + names.join(", "));
+        if (ids.length) lines.push("Signature over printed name");
+    }
+    return lines;
+}
+
 function buildReceiptText(order) {
     const line = "--------------------------------";
     const head = [
@@ -2557,24 +2900,11 @@ function buildReceiptText(order) {
         const pad = Math.max(2, 30 - left.length - right.length);
         return left + " ".repeat(pad) + right;
     });
-    const total = [
-        "",
-        line
-    ];
-    if (order.discountType) {
-        total.push("SUBTOTAL               P" + Number(order.subtotal || order.total || 0).toFixed(2));
-        total.push("SENIOR DISC(20%)      -P" + Number(order.discountAmount || 0).toFixed(2));
-    }
-    total.push("TOTAL                  P" + Number(order.total || 0).toFixed(2));
+    const total = ["", line, ...receiptBreakdownLines(order)];
+    total.push("TOTAL AMOUNT DUE       P" + Number(order.total || 0).toFixed(2));
     if (String(order.paymentMethod || "").toLowerCase().includes("cash")) {
         total.push("Tendered               P" + Number(order.tendered ?? 0).toFixed(2));
         total.push("Change                 P" + Number(order.change ?? 0).toFixed(2));
-    }
-    if (order.discountType) {
-        total.push(line);
-        total.push("SC/PWD ID: " + String(order.discountId || ""));
-        total.push("Name: " + String(order.discountName || ""));
-        total.push("Signature over printed name");
     }
     total.push(line, "  Thank you! Please come again.", "");
     return head.concat(line, meta, line, items, total).join("\n");
@@ -2813,7 +3143,7 @@ function cancelOrder(silent = false) {
     cart = [];
     const customerInput = document.getElementById("customerNameInput");
     if (customerInput) customerInput.value = "";
-    resetSeniorDiscount();
+    resetCheckoutDiscount();
     setCartDrawerOpen(false);
     cartDrawerExpanded = false;
     currentOrderId = generateOrderId(); // fresh ID for next order
@@ -2939,21 +3269,53 @@ async function logWasteItems(items, reason) {
 // ── Waste product search combobox ─────────────────────────────────────────
 
 let wasteSelectedProductId = null;
+let wasteSelectedSourceType = "";
 let wasteActiveIndex = 0;
 let wasteSelectedUnitPrice = 0;
 
 function syncWasteTotalCost() {
     const qtyInput = document.getElementById("wasteQty");
     const totalInput = document.getElementById("wastePrice");
+    const unitCostInput = document.getElementById("wasteUnitCost");
     if (!qtyInput || !totalInput || !wasteSelectedProductId) return;
     const quantity = Number(qtyInput.value || 0);
+    if (unitCostInput) unitCostInput.value = wasteSelectedUnitPrice.toFixed(2);
     if (quantity > 0) {
         totalInput.value = (quantity * wasteSelectedUnitPrice).toFixed(2);
-    }
+    } else totalInput.value = "0.00";
 }
 
 function buildWasteProductSearch() {
     renderWasteProductDropdown(document.getElementById("wasteProductName")?.value || "");
+}
+
+function getWasteSourceOptions() {
+    const menuOptions = (allProducts || []).map(product => {
+        const linkedSupplies = (allInventoryItems || []).filter(item => {
+            const linkedIds = Array.isArray(item.menuProductIds) ? item.menuProductIds.map(String) : [];
+            if (item.menuProductId) linkedIds.push(String(item.menuProductId));
+            return linkedIds.includes(String(product._id));
+        });
+        const unitCost = linkedSupplies.length
+            ? linkedSupplies.reduce((sum, item) =>
+                sum + (Number(item.price) || 0) * (Number(item.unitsPerSale) || 0), 0)
+            : Number(product.price) || 0;
+        return {
+            id: String(product._id),
+            sourceType: "menu",
+            name: product.name,
+            category: product.category,
+            unitCost
+        };
+    });
+    const supplyOptions = (allInventoryItems || []).map(item => ({
+        id: String(item._id),
+        sourceType: "inventory",
+        name: item.productName,
+        category: item.category,
+        unitCost: Number(item.price) || 0
+    }));
+    return [...menuOptions, ...supplyOptions];
 }
 
 function openWasteDropdown() {
@@ -2973,23 +3335,24 @@ function renderWasteProductDropdown(searchTerm) {
     }
 
     const term = (searchTerm || "").trim().toLowerCase();
-    const matches = (allProducts || []).filter(product =>
+    const matches = getWasteSourceOptions().filter(product =>
         !term
-        || product.name.toLowerCase().includes(term)
-        || (product.category || "").toLowerCase().includes(term)
+        || String(product.name || "").toLowerCase().includes(term)
+        || String(product.category || "").toLowerCase().includes(term)
     );
 
     dropdown.innerHTML = matches.length
         ? matches.map((product, index) => `
-            <button type="button" class="waste-product-option ${index === 0 ? "selected" : ""}" data-product-id="${escapeHtml(product._id)}">
+            <button type="button" class="waste-product-option ${index === 0 ? "selected" : ""}"
+                data-product-id="${escapeHtml(product.id)}" data-source-type="${product.sourceType}">
                 <span class="wpo-name">${escapeHtml(product.name)}</span>
-                <span class="wpo-meta">${escapeHtml(product.category || "Uncategorized")} · ₱${Number(product.price || 0).toFixed(2)}</span>
+                <span class="wpo-meta">${product.sourceType === "inventory" ? "Inventory supply" : "Menu item"} · ${escapeHtml(product.category || "Uncategorized")} · ₱${Number(product.unitCost || 0).toFixed(2)}/unit</span>
             </button>
         `).join("")
         : `<div class="waste-product-option waste-product-empty">No items found</div>`;
 
     dropdown.querySelectorAll("[data-product-id]").forEach(option => {
-        option.addEventListener("click", () => selectWasteProduct(option.dataset.productId));
+        option.addEventListener("click", () => selectWasteProduct(option.dataset.productId, option.dataset.sourceType));
     });
 }
 
@@ -3007,19 +3370,26 @@ function moveWasteHighlight(delta) {
     options[wasteActiveIndex].scrollIntoView({ block: "nearest" });
 }
 
-function selectWasteProduct(productId) {
-    const product = allProducts.find(p => p._id === productId);
+function selectWasteProduct(productId, sourceType = "menu") {
+    const product = sourceType === "inventory"
+        ? allInventoryItems.find(item => String(item._id) === String(productId))
+        : allProducts.find(item => String(item._id) === String(productId));
     const nameInput = document.getElementById("wasteProductName");
     const priceInput = document.getElementById("wastePrice");
     const dropdown = document.getElementById("wasteProductDropdown");
-    if (!product) {
-        return;
-    }
+    if (!product) return;
 
-    if (nameInput) nameInput.value = product.name;
-    wasteSelectedUnitPrice = Number(product.price || 0);
+    if (nameInput) nameInput.value = sourceType === "inventory" ? product.productName : product.name;
+    if (sourceType === "inventory") {
+        wasteSelectedUnitPrice = Number(product.price || 0);
+    } else {
+        wasteSelectedUnitPrice = getWasteSourceOptions().find(option =>
+            option.id === String(productId) && option.sourceType === sourceType
+        )?.unitCost ?? Number(product.price || 0);
+    }
     if (priceInput) priceInput.value = wasteSelectedUnitPrice.toFixed(2);
     wasteSelectedProductId = productId;
+    wasteSelectedSourceType = sourceType;
     syncWasteTotalCost();
     if (dropdown) dropdown.style.display = "none";
     playSound("qty");
@@ -3030,15 +3400,18 @@ function resetWasteForm() {
     const name = document.getElementById("wasteProductName");
     const qtyInput = document.getElementById("wasteQty");
     const priceInput = document.getElementById("wastePrice");
+    const unitCostInput = document.getElementById("wasteUnitCost");
     const reasonSelect = document.getElementById("wasteReason");
     const dropdown = document.getElementById("wasteProductDropdown");
 
     if (name) name.value = "";
-    if (qtyInput) qtyInput.value = "";
+    if (qtyInput) qtyInput.value = "1";
     if (priceInput) priceInput.value = "";
+    if (unitCostInput) unitCostInput.value = "";
     if (reasonSelect) reasonSelect.value = "Wrong Order";
     if (dropdown) dropdown.style.display = "none";
     wasteSelectedProductId = null;
+    wasteSelectedSourceType = "";
     wasteActiveIndex = 0;
     wasteSelectedUnitPrice = 0;
     if (form) form.style.display = "none";
@@ -3074,6 +3447,12 @@ function setupWasteLogForm() {
         nameInput.addEventListener("focus", openWasteDropdown);
         nameInput.addEventListener("input", () => {
             wasteSelectedProductId = null;
+            wasteSelectedSourceType = "";
+            wasteSelectedUnitPrice = 0;
+            const unitCost = document.getElementById("wasteUnitCost");
+            const totalCost = document.getElementById("wastePrice");
+            if (unitCost) unitCost.value = "";
+            if (totalCost) totalCost.value = "";
             openWasteDropdown();
         });
         nameInput.addEventListener("keydown", event => {
@@ -3090,7 +3469,7 @@ function setupWasteLogForm() {
                     : null;
                 if (selected) {
                     event.preventDefault();
-                    selectWasteProduct(selected.dataset.productId);
+                    selectWasteProduct(selected.dataset.productId, selected.dataset.sourceType);
                 }
             } else if (event.key === "Escape") {
                 const dropdown = document.getElementById("wasteProductDropdown");
@@ -3101,7 +3480,11 @@ function setupWasteLogForm() {
 
     const qtyInput = document.getElementById("wasteQty");
     if (qtyInput) {
-        qtyInput.addEventListener("input", syncWasteTotalCost);
+        qtyInput.addEventListener("input", () => {
+            const whole = String(qtyInput.value || "").split(/[.,]/, 1)[0].replace(/\D/g, "");
+            if (whole) qtyInput.value = String(Math.min(999, Number(whole)));
+            syncWasteTotalCost();
+        });
     }
 
     // Close the dropdown when clicking anywhere outside it.
@@ -3116,13 +3499,10 @@ function setupWasteLogForm() {
         saveBtn.addEventListener("click", async () => {
             const name = document.getElementById("wasteProductName");
             const qtyInput = document.getElementById("wasteQty");
-            const priceInput = document.getElementById("wastePrice");
             const reasonSelect = document.getElementById("wasteReason");
 
             const productName = (name ? name.value : "").trim();
             const quantity = Number(qtyInput ? qtyInput.value : 0);
-            const price = Number(priceInput ? priceInput.value : 0);
-
             if (!productName) {
                 showPosAlert({
                     title: "Missing Product Name",
@@ -3132,24 +3512,24 @@ function setupWasteLogForm() {
                 });
                 return;
             }
-            if (!(quantity > 0)) {
+            if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
                 showPosAlert({
                     title: "Invalid Quantity",
                     icon: "fa-circle-info",
                     iconClass: "info",
-                    bodyHtml: '<p class="pos-modal-note">Enter a quantity above zero.</p>'
+                    bodyHtml: '<p class="pos-modal-note">Enter a whole-number quantity from 1 to 999.</p>'
                 });
                 return;
             }
 
-            const totalCost = Number(priceInput ? priceInput.value : 0);
             const payload = {
                 productName,
                 cashier: getCashierName(),
                 quantity,
-                price: quantity > 0 ? totalCost / quantity : 0,
                 reason: reasonSelect ? reasonSelect.value : "Other"
             };
+            if (wasteSelectedSourceType === "inventory") payload.inventoryItemId = wasteSelectedProductId;
+            else if (wasteSelectedSourceType === "menu") payload.menuProductId = wasteSelectedProductId;
             try {
                 const managerOverride = await requestManagerOverride("logging food waste");
                 if (managerOverride === null) return;

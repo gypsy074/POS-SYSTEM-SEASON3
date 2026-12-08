@@ -9,6 +9,7 @@ process.env.SEED_ADMIN_PASSWORD = 'Cafe!Demo Table 2026';
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
@@ -69,6 +70,52 @@ afterAll(async () => {
     await mongoose.disconnect();
     if (mongod) await mongod.stop();
 }, 120000);
+
+describe('Notification stream', () => {
+    test('requires authentication and accepts the EventSource query token', async () => {
+        const unauthorized = await request(app).get('/api/notifications/stream');
+        expect(unauthorized.status).toBe(401);
+
+        const server = app.listen(0);
+        try {
+            await new Promise((resolve, reject) => {
+                let settled = false;
+                let timeout;
+                const finish = error => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timeout);
+                    if (error) reject(error);
+                    else resolve();
+                };
+                const address = server.address();
+                const streamRequest = http.get({
+                    hostname: '127.0.0.1',
+                    port: address.port,
+                    path: `/api/notifications/stream?token=${encodeURIComponent(adminToken)}`
+                }, response => {
+                    response.on('error', () => {});
+                    expect(response.statusCode).toBe(200);
+                    expect(response.headers['content-type']).toContain('text/event-stream');
+                    response.once('data', chunk => {
+                        expect(chunk.toString()).toContain(': connected');
+                        streamRequest.destroy();
+                        finish();
+                    });
+                });
+                streamRequest.on('error', error => {
+                    if (error.code !== 'ECONNRESET') finish(error);
+                });
+                timeout = setTimeout(() => {
+                    streamRequest.destroy();
+                    finish(new Error('Authenticated SSE stream did not send its initial comment.'));
+                }, 3000);
+            });
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
+});
 
 async function createProduct(name, price, stock, category = 'Test') {
     const res = await request(app)
@@ -729,6 +776,84 @@ describe('Orders & stock', () => {
 });
 
 describe('Waste & stock', () => {
+    test('waste cost is calculated from linked inventory costs instead of submitted prices', async () => {
+        const product = await createProduct('TestWasteCostMenu', 100, 8);
+        const supplyResponse = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestWasteCostIngredient',
+                category: 'Test Supplies',
+                price: 17,
+                stock: 0,
+                unitsPerSale: 2,
+                menuProductIds: [product._id]
+            });
+        expect(supplyResponse.status).toBe(201);
+        const received = await request(app)
+            .post(`/api/inventory/${supplyResponse.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 4, unitCost: 17 });
+        expect(received.status).toBe(200);
+
+        const waste = await request(app)
+            .post('/api/waste')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                menuProductId: product._id,
+                productName: product.name,
+                quantity: 2,
+                price: 5600,
+                reason: 'Unit Test'
+            });
+        expect(waste.status).toBe(201);
+        expect(waste.body.price).toBe(34);
+        expect(waste.body.totalCost).toBe(68);
+    });
+
+    test('inventory-supply waste uses consumed batch cost and rejects a missing quantity', async () => {
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ productName: 'TestWasteCostSupply', category: 'Test Supplies', price: 11, stock: 0 });
+        const received = await request(app)
+            .post(`/api/inventory/${supply.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 3, unitCost: 13 });
+        expect(received.status).toBe(200);
+
+        const waste = await request(app)
+            .post('/api/waste')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                inventoryItemId: supply.body._id,
+                productName: 'Forged name',
+                quantity: 2,
+                price: 5600,
+                reason: 'Unit Test'
+            });
+        expect(waste.status).toBe(201);
+        expect(waste.body.productName).toBe('TestWasteCostSupply');
+        expect(waste.body.price).toBe(13);
+        expect(waste.body.totalCost).toBe(26);
+
+        const invalid = await request(app)
+            .post('/api/waste')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ inventoryItemId: supply.body._id, productName: 'TestWasteCostSupply' });
+        expect(invalid.status).toBe(400);
+    });
+
+    test('waste endpoint rejects fractional quantities before authorization processing', async () => {
+        const product = await createProduct('TestFractionalWaste', 10, 4);
+        const response = await request(app)
+            .post('/api/waste')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ productName: product.name, quantity: 1.5 });
+        expect(response.status).toBe(400);
+        expect(response.body.error).toMatch(/whole-number quantity from 1 to 999/);
+    });
+
     test('cashier cannot log waste without manager username and password', async () => {
         await createProduct('TestKapeNoAuth', 90, 10);
         const res = await request(app)
@@ -785,6 +910,27 @@ describe('Waste & stock', () => {
 });
 
 describe('Inventory batches and receiving', () => {
+    test('inventory loss quantities reject fractional units', async () => {
+        const supply = await createSupply('TestWholeNumberLoss');
+        const response = await request(app)
+            .post(`/api/inventory/${supply._id}/loss`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 1.5, classification: 'Expired', stageDetected: 'In Storage' });
+        expect(response.status).toBe(400);
+        expect(response.body.error).toMatch(/whole number from 1 to 999/);
+    });
+
+    test('kitchen transfers reject fractional units', async () => {
+        const supply = await createSupply('TestWholeNumberTransfer');
+        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2099-12-31', unitCost: 1 });
+        const response = await request(app)
+            .post(`/api/inventory/${supply._id}/transfer-to-kitchen`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 1.5 });
+        expect(response.status).toBe(400);
+        expect(response.body.error).toMatch(/whole number from 1 to 999/);
+    });
+
     async function createSupply(name, stock = 0, menuProductIds = []) {
         const response = await request(app)
             .post('/api/inventory')
@@ -815,9 +961,12 @@ describe('Inventory batches and receiving', () => {
         expect(received.body.stock).toBe(8);
         expect(received.body.batch.initialQuantity).toBe(8);
         expect(received.body.defective.classification).toBe('Defective / Damaged on Delivery');
-        expect(received.body.defective.stageDetected).toBe('Upon Delivery');
-        expect(received.body.defective.supplierReturn).toBe(true);
-        expect(received.body.defective.totalCost).toBe(30);
+        expect(received.body.defective.remainingQuantity).toBe(2);
+        expect(received.body.defective.unitCost).toBe(15);
+        const waste = await request(app)
+            .get('/api/waste')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(waste.body.some(entry => entry.productName === 'TestReceivingMilk')).toBe(false);
     });
 
     test('legacy quantity-only receiving defaults expiration and unit cost', async () => {
@@ -873,6 +1022,52 @@ describe('Inventory batches and receiving', () => {
         const savedSupply = inventory.body.find(item => item._id === supply._id);
         expect(savedSupply.stock).toBe(3);
         expect(savedSupply.batches.map(batch => batch.remainingQuantity)).toEqual([0, 3]);
+    });
+
+    test('orders consume Kitchen Stock first and void restores each stock location', async () => {
+        const product = await createProduct('TestKitchenFirst', 50, 10);
+        const supplyResponse = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestKitchenSupply',
+                category: 'Test Supplies',
+                price: 10,
+                stock: 2,
+                kitchenStock: 2,
+                menuProductIds: [product._id]
+            });
+        expect(supplyResponse.status).toBe(201);
+        const supplyId = supplyResponse.body._id;
+
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: product.name, quantity: 3, price: product.price }] });
+        expect(order.status).toBe(201);
+
+        const afterSale = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const depleted = afterSale.body.find(item => item._id === supplyId);
+        expect(depleted.stock).toBe(1);
+        expect(depleted.kitchenStock).toBe(0);
+
+        const voided = await request(app)
+            .patch(`/api/orders/${order.body._id}/void`)
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                managerOverrideUsername: 'admin',
+                managerOverridePassword: 'Cafe!Demo Table 2026'
+            });
+        expect(voided.status).toBe(200);
+
+        const afterVoid = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const restored = afterVoid.body.find(item => item._id === supplyId);
+        expect(restored.stock).toBe(2);
+        expect(restored.kitchenStock).toBe(2);
     });
 
     test('expired batches are not available to POS orders', async () => {
@@ -932,6 +1127,87 @@ describe('Inventory batches and receiving', () => {
         expect(loss.status).toBe(201);
         expect(loss.body.record.totalCost).toBe(8);
         expect(loss.body.item.stock).toBe(3);
+    });
+});
+
+describe('Returns', () => {
+    test('supplier credits and customer wastage are recorded without exceeding returned quantities', async () => {
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ productName: 'TestReturnSupply', category: 'Test Supplies', price: 12, stock: 0 });
+        expect(supply.status).toBe(201);
+        const receipt = await request(app)
+            .post(`/api/inventory/${supply.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 0, defectiveQuantity: 2, unitCost: 12 });
+        expect(receipt.status).toBe(200);
+
+        const fractionalReturn = await request(app)
+            .post('/api/returns/supplier')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                inventoryBatchId: receipt.body.defective._id,
+                supplierName: 'Test Supplier',
+                quantity: 1.5
+            });
+        expect(fractionalReturn.status).toBe(400);
+
+        const supplierReturn = await request(app)
+            .post('/api/returns/supplier')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                inventoryBatchId: receipt.body.defective._id,
+                supplierName: 'Test Supplier',
+                quantity: 1,
+                creditAmount: 12,
+                status: 'Returned'
+            });
+        expect(supplierReturn.status).toBe(201);
+        expect(supplierReturn.body.status).toBe('Returned');
+        expect(supplierReturn.body.inventoryBatchId).toBe(receipt.body.defective._id);
+        const remainingBatch = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const defectiveBatch = remainingBatch.body
+            .find(item => item._id === supply.body._id)
+            .batches.find(batch => batch._id === receipt.body.defective._id);
+        expect(defectiveBatch.remainingQuantity).toBe(1);
+        const credited = await request(app)
+            .put(`/api/returns/${supplierReturn.body._id}/status`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ status: 'Credited', creditAmount: 12 });
+        expect(credited.status).toBe(200);
+
+        const product = await createProduct('TestCustomerReturn', 40, 4);
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ items: [{ name: product.name, quantity: 2, price: product.price }] });
+        expect(order.status).toBe(201);
+        const customerReturn = await request(app)
+            .post('/api/returns/customer')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                orderId: order.body._id,
+                orderItemIndex: 0,
+                quantity: 1,
+                disposition: 'Wastage',
+                reason: 'Opened by customer'
+            });
+        expect(customerReturn.status).toBe(201);
+        expect(customerReturn.body.record.status).toBe('Wasted');
+
+        const duplicateQuantity = await request(app)
+            .post('/api/returns/customer')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                orderId: order.body._id,
+                orderItemIndex: 0,
+                quantity: 2,
+                disposition: 'Restock'
+            });
+        expect(duplicateQuantity.status).toBe(409);
     });
 });
 
@@ -1425,7 +1701,27 @@ describe('Category management', () => {
 });
 
 describe('Senior discount', () => {
-    test('Senior order: drinks receive 20% discount and amounts are server-computed', async () => {
+    test('empty active discount list restores usable Senior Citizen and PWD defaults', async () => {
+        const collection = mongoose.connection.collection('discountreferences');
+        await collection.deleteMany({});
+        await collection.insertOne({
+            discountName: 'Disabled test discount',
+            discountType: 'percentage',
+            discountValue: 10,
+            isVatExempt: false,
+            requiresIdAndName: false,
+            applicableScope: 'all_items',
+            status: 'Inactive'
+        });
+        const response = await request(app)
+            .get('/api/reference/discounts')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(response.status).toBe(200);
+        expect(response.body.map(discount => discount.discountName)).toEqual(['PWD', 'Senior Citizen']);
+        expect(response.body.every(discount => discount.status === 'Active')).toBe(true);
+    });
+
+    test('Senior order: one qualifying unit is VAT-exempt and totals are server-computed', async () => {
         await createProduct('TestSeniorDrink', 100, 3, 'Drinks');
         const res = await request(app)
             .post('/api/orders')
@@ -1440,10 +1736,12 @@ describe('Senior discount', () => {
             });
         expect(res.status).toBe(201);
         expect(Number(res.body.subtotal)).toBe(200);
-        expect(Number(res.body.discountAmount)).toBe(40);
-        expect(Number(res.body.total)).toBe(160);
-        expect(res.body.discountType).toBe('Senior');
+        expect(Number(res.body.discountAmount)).toBe(17.86);
+        expect(Number(res.body.total)).toBe(171.43);
+        expect(res.body.discountType).toBe('Senior Citizen');
         expect(res.body.discountId).toBe('SC-123456789');
+        expect(Number(res.body.vatExemptSales)).toBe(89.29);
+        expect(Number(res.body.vatableSales)).toBe(89.29);
     });
 
     test('Senior discount without SC/PWD ID or name → 400', async () => {
@@ -1457,7 +1755,7 @@ describe('Senior discount', () => {
                 discountName: 'Lola Maria'
             });
         expect(res.status).toBe(400);
-        expect(String(res.body.error)).toMatch(/SC\/PWD ID/);
+        expect(String(res.body.error)).toMatch(/ID number and customer name/);
     });
 
     test('unknown discount type → 400', async () => {
@@ -1472,7 +1770,25 @@ describe('Senior discount', () => {
         expect(res.status).toBe(400);
     });
 
-    test('Senior discount does not apply to meals', async () => {
+    test('category-scoped discounts do not apply to items outside the selected category', async () => {
+        const categories = await request(app)
+            .get('/api/reference/categories?scope=Menu')
+            .set('Authorization', `Bearer ${adminToken}`);
+        const drinks = categories.body.find(category => category.name === 'Drinks');
+        expect(drinks).toBeDefined();
+        const discount = await request(app)
+            .post('/api/reference/discounts')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                discountName: 'Drinks Only Test',
+                discountType: 'percentage',
+                discountValue: 20,
+                isVatExempt: true,
+                requiresIdAndName: true,
+                applicableScope: 'specific_categories',
+                categoryIds: [drinks._id]
+            });
+        expect(discount.status).toBe(201);
         const res = await request(app)
             .post('/api/orders')
             .set('Authorization', `Bearer ${cashierToken}`)
@@ -1480,14 +1796,157 @@ describe('Senior discount', () => {
                 cashier: 'tester',
                 items: [{ name: 'TestSeniorMeal', quantity: 1, price: 100 }],
                 total: 123,
-                discountType: 'Senior',
+                discountReferenceId: discount.body._id,
                 discountId: 'SC-MEAL',
                 discountName: 'Lola Maria'
             });
         expect(res.status).toBe(201);
         expect(Number(res.body.total)).toBe(100);
         expect(Number(res.body.discountAmount)).toBe(0);
-        expect(res.body.discountType).toBe('Senior');
+        expect(res.body.discountType).toBe('Drinks Only Test');
+    });
+
+    test('discounts cap units per ID and prioritize the highest-priced eligible units', async () => {
+        const discount = await request(app)
+            .post('/api/reference/discounts')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                discountName: 'One Item Per ID Test',
+                discountType: 'percentage',
+                discountValue: 20,
+                isVatExempt: false,
+                requiresIdAndName: true,
+                maxItemsPerId: 1
+            });
+        expect(discount.status).toBe(201);
+        const highPrice = await createProduct('TestDiscountHighPrice', 200, 3, 'Discount Test');
+        const lowPrice = await createProduct('TestDiscountLowPrice', 100, 3, 'Discount Test');
+
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [
+                    { name: lowPrice.name, quantity: 1, price: lowPrice.price },
+                    { name: highPrice.name, quantity: 1, price: highPrice.price }
+                ],
+                discountReferenceId: discount.body._id,
+                discountIds: ['TEST-ID'],
+                discountCustomerNames: ['Test Customer']
+            });
+        expect(order.status).toBe(201);
+        expect(Number(order.body.discountAmount)).toBe(40);
+        expect(Number(order.body.total)).toBe(260);
+    });
+});
+
+describe('Sales targets and daily report', () => {
+    test('targets are unique by date and report exposes daily sales breakdowns', async () => {
+        const targetDate = '2026-03-15';
+        const targetRes = await request(app)
+            .put('/api/sales-targets')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ targetDate, targetAmount: 1000 });
+        expect(targetRes.status).toBe(200);
+        expect(targetRes.body.targetDate).toBe(targetDate);
+        expect(Number(targetRes.body.targetAmount)).toBe(1000);
+
+        await createProduct('TargetReportProduct', 112, 3, 'Report Test');
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                cashier: 'tester',
+                date: `${targetDate}T12:00:00+08:00`,
+                items: [{ name: 'TargetReportProduct', quantity: 1, price: 112 }]
+            });
+        expect(orderRes.status).toBe(201);
+
+        const reportRes = await request(app)
+            .get(`/api/sales-report?from=${targetDate}&to=${targetDate}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(reportRes.status).toBe(200);
+        expect(reportRes.body).toHaveLength(1);
+        expect(reportRes.body[0]).toMatchObject({
+            date: targetDate,
+            targetSales: 1000,
+            grossSales: 112,
+            voidsAndRefunds: 0,
+            netSales: 112,
+            variance: -888,
+            achievementPercent: 11.2
+        });
+    });
+
+    test('only admins may save targets and invalid dates are rejected', async () => {
+        const forbidden = await request(app)
+            .put('/api/sales-targets')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({ targetDate: '2026-03-16', targetAmount: 500 });
+        expect(forbidden.status).toBe(403);
+
+        const invalidDate = await request(app)
+            .put('/api/sales-targets')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ targetDate: '2026-02-31', targetAmount: 500 });
+        expect(invalidDate.status).toBe(400);
+    });
+});
+
+describe('Tax and discount policy', () => {
+    test('VAT-exclusive prices add configured VAT to the server-calculated order total', async () => {
+        const policy = {
+            vatRate: 12,
+            pricesVatInclusive: false,
+            maxEligibleItemsPerId: 3
+        };
+        const update = await request(app)
+            .put('/api/settings/tax-discounts')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send(policy);
+        expect(update.status).toBe(200);
+        try {
+            await createProduct('TaxExclusiveProduct', 100, 2, 'Tax Test');
+            const order = await request(app)
+                .post('/api/orders')
+                .set('Authorization', `Bearer ${cashierToken}`)
+                .send({
+                    cashier: 'tester',
+                    items: [{ name: 'TaxExclusiveProduct', quantity: 1, price: 100 }]
+                });
+            expect(order.status).toBe(201);
+            expect(Number(order.body.total)).toBe(112);
+            expect(Number(order.body.vatableSales)).toBe(100);
+            expect(Number(order.body.vatAmount)).toBe(12);
+        } finally {
+            await request(app)
+                .put('/api/settings/tax-discounts')
+                .set('Authorization', `Bearer ${adminToken}`)
+                .send({ vatRate: 12, pricesVatInclusive: true, maxEligibleItemsPerId: 1 });
+        }
+    });
+});
+
+describe('Admin reference and dashboard APIs', () => {
+    test('reference and dashboard endpoints return JSON without missing-route responses', async () => {
+        const [menu, inventory, units, categories, discounts, insights, waste] = await Promise.all([
+            request(app).get('/api/reference/menu-items').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/reference/inventory-items').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/reference/units').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/reference/categories').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/reference/discounts').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/insights').set('Authorization', `Bearer ${adminToken}`),
+            request(app).get('/api/waste').set('Authorization', `Bearer ${adminToken}`)
+        ]);
+        for (const response of [menu, inventory, units, categories, discounts, waste]) {
+            expect(response.status).toBe(200);
+            expect(response.headers['content-type']).toMatch(/application\/json/);
+            expect(Array.isArray(response.body)).toBe(true);
+        }
+        expect(units.body).toEqual(['g', 'mL', 'pcs', 'packs']);
+        expect(insights.status).toBe(200);
+        expect(insights.headers['content-type']).toMatch(/application\/json/);
+        expect(insights.body).toEqual(expect.any(Object));
     });
 });
 

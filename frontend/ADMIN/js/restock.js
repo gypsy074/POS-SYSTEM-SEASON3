@@ -7,7 +7,11 @@
 
 let restockRequest = null;
 
-function openRestockModal({ id, type, label, suggested }) {
+function restockDateInputValue(date = new Date()) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function openRestockModal({ id, type, label, suggested, item = null }) {
     let overlay = document.getElementById("restockModalOverlay");
     if (!overlay) {
         overlay = document.createElement("div");
@@ -35,11 +39,35 @@ function openRestockModal({ id, type, label, suggested }) {
                             <input type="number" class="restock-field" id="restockDefectiveQty" min="0" step="0.001" inputmode="decimal">
                         </div>
                         <div>
-                            <label class="restock-field-label" for="restockPurchaseDate">Purchase date</label>
+                            <label class="restock-field-label" for="restockItemType">Item type</label>
+                            <select class="restock-field" id="restockItemType">
+                                <option value="Perishable">Perishable · FEFO</option>
+                                <option value="Non-Perishable">Non-Perishable · FIFO</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockStorageLocation">Storage location</label>
+                            <select class="restock-field" id="restockStorageLocation">
+                                <option>Main Storage</option>
+                                <option>Chiller / Freezer</option>
+                                <option>Dry Pantry</option>
+                                <option>Kitchen Station</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockBatchNumber">Batch / Lot number</label>
+                            <input type="text" class="restock-field" id="restockBatchNumber" maxlength="80">
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockSupplierName">Supplier</label>
+                            <input type="text" class="restock-field" id="restockSupplierName" maxlength="120">
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockPurchaseDate">Date received</label>
                             <input type="date" class="restock-field" id="restockPurchaseDate">
                         </div>
                         <div>
-                            <label class="restock-field-label" for="restockExpirationDate">Expiration date</label>
+                            <label class="restock-field-label" for="restockExpirationDate">Expiration / Best-before (N/A if non-perishable)</label>
                             <input type="date" class="restock-field" id="restockExpirationDate">
                         </div>
                         <div>
@@ -78,13 +106,19 @@ function openRestockModal({ id, type, label, suggested }) {
     if (type === "inventory") {
         document.getElementById("restockGoodQty").value = "";
         document.getElementById("restockDefectiveQty").value = "";
-        document.getElementById("restockPurchaseDate").value = new Date().toISOString().slice(0, 10);
+        document.getElementById("restockPurchaseDate").value = restockDateInputValue();
         document.getElementById("restockExpirationDate").value = "";
         document.getElementById("restockUnitCost").value = "";
         document.getElementById("restockRemarks").value = "";
+        document.getElementById("restockItemType").value = item?.itemType || "Perishable";
+        document.getElementById("restockStorageLocation").value = item?.storageLocation || "Main Storage";
+        document.getElementById("restockBatchNumber").value = "";
+        document.getElementById("restockSupplierName").value = item?.supplierName || "";
+        document.getElementById("restockUnitCost").value = item?.price == null ? "" : String(item.price);
+        updateRestockExpiryAvailability();
     }
 
-    restockRequest = { id, type, label };
+    restockRequest = { id, type, label, item };
 
     const overlayEl = overlay;
     const close = () => {
@@ -115,6 +149,10 @@ function openRestockModal({ id, type, label, suggested }) {
                 purchaseDate: document.getElementById("restockPurchaseDate").value,
                 expirationDate: document.getElementById("restockExpirationDate").value,
                 unitCost: unitCostValue === "" ? undefined : Number(unitCostValue),
+                itemType: document.getElementById("restockItemType").value,
+                storageLocation: document.getElementById("restockStorageLocation").value,
+                batchNumber: document.getElementById("restockBatchNumber").value.trim(),
+                supplierName: document.getElementById("restockSupplierName").value.trim(),
                 remarks: document.getElementById("restockRemarks").value.trim()
             };
             close();
@@ -136,8 +174,19 @@ function openRestockModal({ id, type, label, suggested }) {
     document.addEventListener("keydown", onKey);
     document.getElementById("restockOkBtn").onclick = submitRestock;
     document.getElementById("restockCancelBtn").onclick = close;
+    const itemTypeInput = document.getElementById("restockItemType");
+    if (itemTypeInput) itemTypeInput.onchange = updateRestockExpiryAvailability;
     overlayEl.classList.add("open");
     (type === "inventory" ? document.getElementById("restockGoodQty") : qtyInput).focus();
+}
+
+function updateRestockExpiryAvailability() {
+    const itemType = document.getElementById("restockItemType")?.value;
+    const expiry = document.getElementById("restockExpirationDate");
+    if (!expiry) return;
+    const nonPerishable = itemType === "Non-Perishable";
+    expiry.disabled = nonPerishable;
+    if (nonPerishable) expiry.value = "";
 }
 
 async function doRestock({ id, type, label, quantity, reason, receiving }) {
@@ -191,7 +240,7 @@ function setupRestockButtons() {
             if (!btn || btn.dataset.restockType !== "inventory") return;
             event.stopPropagation();
             const item = allInventory.find(i => i._id === btn.dataset.restockId);
-            if (item) openRestockModal({ id: item._id, type: "inventory", label: item.productName });
+            if (item) openRestockModal({ id: item._id, type: "inventory", label: item.productName, item });
         });
     }
 

@@ -158,6 +158,8 @@ const HEADER_VIEW_TITLES = {
     "users-view":      { icon: "fa-user-plus", title: "Add Users" },
     "menu-view":       { icon: "fa-utensils", title: "Add Menu" },
     "inventory-view":   { icon: "fa-boxes-stacked", title: "Inventory" },
+    "reference-view":  { icon: "fa-table-list", title: "Reference Menu" },
+    "returns-view":    { icon: "fa-arrow-rotate-left", title: "Returns" },
     "waste-view":      { icon: "fa-recycle", title: "Waste Food" },
     "audit-view":      { icon: "fa-scroll", title: "Audit Log" },
     "settings-view":   { icon: "fa-gear", title: "Settings" }
@@ -191,6 +193,7 @@ function refreshCurrentPanel() {
         if (activePanelId === "menu-view")      return loadLiveMenuData();
         if (activePanelId === "users-view")     return loadLiveUserData();
         if (activePanelId === "inventory-view") return loadLiveInventoryData();
+        if (activePanelId === "returns-view")   return loadReturnData();
         if (activePanelId === "waste-view")     return loadWasteData();
         if (activePanelId === "audit-view")     return loadAuditData();
         if (activePanelId === "settings-view")  return loadSettings();

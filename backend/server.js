@@ -15,6 +15,7 @@ const helmet = require('helmet');
 const compression = require('compression');
 const rateLimit = require('express-rate-limit');
 const { validatePassword } = require('./password-policy');
+const webpush = require('web-push');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 // Prefer IPv4 — Atlas `mongodb+srv` lookups can hang on Windows Node when
@@ -22,6 +23,8 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 dns.setDefaultResultOrder('ipv4first');
 
 const app = express();
+const replenishmentClients = new Set();
+const notificationStreamClients = new Set();
 
 // Render sits behind a proxy — express-rate-limit validates X-Forwarded-For
 // and throws ERR_ERL_UNEXPECTED_X_FORWARDED_FOR (intermittent 500s) unless
@@ -36,6 +39,13 @@ if (!JWT_SECRET) {
 }
 const IS_PRODUCTION_CONFIG = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '8h';
+const VAPID_PUBLIC_KEY = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+const VAPID_PRIVATE_KEY = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+const VAPID_SUBJECT = String(process.env.VAPID_SUBJECT || 'mailto:admin@example.com').trim();
+const WEB_PUSH_CONFIGURED = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+if (WEB_PUSH_CONFIGURED) {
+    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+}
 
 // Middleware Engine Configuration
 // The frontend is served same-origin by this Express app, so CORS is not
@@ -180,16 +190,39 @@ const orderSchema = new mongoose.Schema({
     date: { type: Date, default: Date.now },
     receiptId: { type: String, default: () => String(Date.now()).slice(-8) },
     items: { type: [orderItemSchema], default: [] },
+    stockUsage: {
+        type: [{
+            inventoryItemId: { type: String, required: true },
+            menuProductId: { type: String, default: '' },
+            kitchenQuantity: { type: Number, default: 0, min: 0 },
+            inventoryQuantity: { type: Number, default: 0, min: 0 },
+            batchDeductions: {
+                type: [{ batchId: { type: String, required: true }, quantity: { type: Number, required: true, min: 0 } }],
+                default: []
+            }
+        }],
+        default: []
+    },
     total: { type: Number, default: 0, min: 0 },
     tendered: { type: Number, default: 0, min: 0 },
     change: { type: Number, default: 0, min: 0 },
-    // Senior/PWD discount — server computes the amounts, never trusts the
-    // client total when a discount is present. discountId is the SC/PWD ID.
-    discountType: { type: String, enum: ["", "Senior"], default: "" },
-    discountRate: { type: Number, default: 0, min: 0, max: 0.2 },
+    // Discount and tax amounts are recomputed by the server from the active
+    // reference and tax policy; client-supplied totals are never authoritative.
+    discountType: { type: String, default: "", trim: true },
+    discountReferenceId: { type: String, default: "" },
+    discountRate: { type: Number, default: 0, min: 0 },
     discountAmount: { type: Number, default: 0, min: 0 },
     discountId: { type: String, default: "", trim: true },
     discountName: { type: String, default: "", trim: true },
+    discountIds: { type: [String], default: [] },
+    discountCustomerNames: { type: [String], default: [] },
+    isVatExempt: { type: Boolean, default: false },
+    vatRate: { type: Number, default: 12, min: 0, max: 100 },
+    vatableSales: { type: Number, default: 0, min: 0 },
+    vatAmount: { type: Number, default: 0, min: 0 },
+    vatExemptSales: { type: Number, default: 0, min: 0 },
+    lessVat: { type: Number, default: 0, min: 0 },
+    taxBreakdownVersion: { type: Number, default: 0 },
     subtotal: { type: Number, default: 0, min: 0 },
     // Idempotency key for offline sync retries — must be unique per order.
     clientOrderId: { type: String, trim: true }
@@ -247,22 +280,38 @@ const Session = mongoose.model('Session', sessionSchema);
 const inventorySchema = new mongoose.Schema({
     productName: { type: String, required: true, trim: true },
     category: { type: String, required: true, trim: true },
+    unit: { type: String, enum: ['g', 'mL', 'pcs', 'packs'], default: 'pcs' },
     price: { type: Number, required: true, min: 0 },
     stock: { type: Number, required: true, min: 0 },
+    kitchenStock: { type: Number, default: 0, min: 0 },
+    fallbackToInventory: { type: Boolean, default: true },
+    itemType: { type: String, enum: ['Perishable', 'Non-Perishable'], default: 'Perishable' },
+    rotationRule: { type: String, enum: ['FEFO', 'FIFO'], default: 'FEFO' },
+    storageLocation: { type: String, default: 'Main Storage', trim: true, maxlength: 100 },
+    supplierName: { type: String, default: '', trim: true, maxlength: 120 },
     minStock: { type: Number, default: 10, min: 0 },
     maxStock: { type: Number, default: 50, min: 0 },
     status: { type: String, default: 'Available' },
     preparationStation: { type: String, enum: ['Kitchen', 'Barista', 'Counter'], default: 'Kitchen' },
     menuProductIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Product' }],
     lowStockThreshold: { type: Number, default: 10, min: 0 },
+    reorderThreshold: { type: Number, default: 10, min: 0 },
     unitsPerSale: { type: Number, default: 1, min: 0 },
+    lastUsedAt: { type: Date, default: null },
     date: { type: String, default: () => new Date().toLocaleDateString() }
 });
 const InventoryItem = mongoose.model('InventoryItem', inventorySchema);
 
 const inventoryBatchSchema = new mongoose.Schema({
     itemId: { type: String, required: true, index: true },
-    classification: { type: String, enum: ['Good / Usable Stock'], default: 'Good / Usable Stock' },
+    classification: {
+        type: String,
+        enum: ['Good / Usable Stock', 'Defective / Damaged on Delivery'],
+        default: 'Good / Usable Stock'
+    },
+    batchNumber: { type: String, default: '', trim: true, maxlength: 80 },
+    supplierName: { type: String, default: '', trim: true, maxlength: 120 },
+    storageLocation: { type: String, default: '', trim: true, maxlength: 100 },
     purchaseDate: { type: Date, default: Date.now },
     expirationDate: { type: Date, default: null },
     initialQuantity: { type: Number, required: true, min: 0 },
@@ -273,12 +322,30 @@ const inventoryBatchSchema = new mongoose.Schema({
 inventoryBatchSchema.index({ itemId: 1, expirationDate: 1 });
 const InventoryBatch = mongoose.model('InventoryBatch', inventoryBatchSchema);
 
+const replenishmentAlertSchema = new mongoose.Schema({
+    type: { type: String, enum: ['REPLENISH_ALERT'], default: 'REPLENISH_ALERT' },
+    itemKind: { type: String, enum: ['Inventory', 'Menu'], default: 'Inventory' },
+    itemId: { type: String, required: true, index: true },
+    itemName: { type: String, required: true, trim: true },
+    remainingStock: { type: Number, required: true, min: 0 },
+    threshold: { type: Number, required: true, min: 0 },
+    status: { type: String, enum: ['LOW_STOCK', 'OUT_OF_STOCK'], required: true },
+    timestamp: { type: Date, default: Date.now, index: true }
+});
+const ReplenishmentAlert = mongoose.model('ReplenishmentAlert', replenishmentAlertSchema);
+
 // --- Food Waste Schema Configuration ---
 const wasteSchema = new mongoose.Schema({
     productName: { type: String, required: true, trim: true },
     category: { type: String, default: "Uncategorized", trim: true },
     cashier: { type: String, default: "Pranselen", trim: true },
-    quantity: { type: Number, required: true, min: 0.001 },
+    quantity: {
+        type: Number,
+        required: true,
+        min: 1,
+        max: 999,
+        validate: { validator: Number.isInteger, message: 'Waste quantity must be a whole number from 1 to 999.' }
+    },
     price: { type: Number, default: 0, min: 0 },
     totalCost: { type: Number, default: 0, min: 0 },
     reason: { type: String, default: "Other", trim: true },
@@ -290,10 +357,59 @@ const wasteSchema = new mongoose.Schema({
     },
     stageDetected: { type: String, enum: ['Upon Delivery', 'In Storage', 'During Preparation'], default: 'During Preparation' },
     batchId: { type: String, default: '' },
+    inventoryItemId: { type: String, default: '' },
     supplierReturn: { type: Boolean, default: false },
     date: { type: Date, default: Date.now }
 });
 const WasteItem = mongoose.model('WasteItem', wasteSchema);
+
+const returnRecordSchema = new mongoose.Schema({
+    type: { type: String, enum: ['Supplier', 'Customer'], required: true },
+    status: {
+        type: String,
+        enum: ['Pending', 'Returned', 'Credited', 'Rejected', 'Restocked', 'Wasted'],
+        required: true
+    },
+    supplierName: { type: String, default: '', trim: true, maxlength: 120 },
+    wasteItemId: { type: String, default: '' },
+    inventoryBatchId: { type: String, default: '' },
+    inventoryItemId: { type: String, default: '' },
+    batchNumber: { type: String, default: '', trim: true, maxlength: 80 },
+    orderId: { type: String, default: '' },
+    orderItemIndex: { type: Number, default: null, min: 0 },
+    receiptId: { type: String, default: '' },
+    menuProductId: { type: String, default: '' },
+    productName: { type: String, required: true, trim: true },
+    category: { type: String, default: 'Uncategorized', trim: true },
+    quantity: { type: Number, required: true, min: 0.001 },
+    disposition: { type: String, enum: ['Restock', 'Wastage', ''], default: '' },
+    reason: { type: String, default: '', trim: true, maxlength: 300 },
+    creditAmount: { type: Number, default: 0, min: 0 },
+    createdBy: { type: String, required: true, trim: true },
+    updatedBy: { type: String, default: '', trim: true },
+    date: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now }
+});
+returnRecordSchema.index({ type: 1, date: -1 });
+returnRecordSchema.index({ orderId: 1, orderItemIndex: 1 });
+const ReturnRecord = mongoose.model('ReturnRecord', returnRecordSchema);
+
+const pushSubscriptionSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    username: { type: String, required: true, trim: true, lowercase: true },
+    role: { type: String, enum: ['Admin', 'Manager', 'Cashier'], required: true },
+    endpointHash: { type: String, required: true, unique: true },
+    subscription: {
+        endpoint: { type: String, required: true },
+        expirationTime: { type: Number, default: null },
+        keys: {
+            p256dh: { type: String, required: true },
+            auth: { type: String, required: true }
+        }
+    },
+    createdAt: { type: Date, default: Date.now }
+});
+const PushSubscription = mongoose.model('PushSubscription', pushSubscriptionSchema);
 
 // --- Audit Log Schema Configuration ---
 const logSchema = new mongoose.Schema({
@@ -306,14 +422,45 @@ const logSchema = new mongoose.Schema({
 logSchema.index({ action: 1, date: -1 });
 const AuditLog = mongoose.model('AuditLog', logSchema);
 
-// Categories are first-class (reserved names persist even before any product
-// uses them), but the source of truth for what the café actually offers is
-// still the products — GET /api/categories returns the union of both.
+// Categories are first-class references. Legacy products and supplies are
+// synchronized into their respective scopes when references are requested.
 const categorySchema = new mongoose.Schema({
-    name: { type: String, required: true, trim: true }
+    name: { type: String, required: true, trim: true },
+    scope: { type: String, enum: ['Menu', 'Inventory'], default: 'Menu' },
+    status: { type: String, enum: ['Active', 'Inactive'], default: 'Active' }
 });
-categorySchema.index({ name: 1 });
+categorySchema.index({ name: 1, scope: 1 });
 const Category = mongoose.model('Category', categorySchema);
+
+const discountReferenceSchema = new mongoose.Schema({
+    discountName: { type: String, required: true, trim: true, maxlength: 80 },
+    discountType: { type: String, enum: ['percentage', 'fixed'], required: true },
+    discountValue: { type: Number, required: true, min: 0, max: 1000000000 },
+    isVatExempt: { type: Boolean, default: false },
+    requiresIdAndName: { type: Boolean, default: false },
+    maxItemsPerId: { type: Number, default: 1, min: 1 },
+    applicableScope: { type: String, enum: ['all_items', 'specific_categories'], default: 'all_items' },
+    categoryIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Category' }],
+    status: { type: String, enum: ['Active', 'Inactive'], default: 'Active' }
+}, { timestamps: true });
+discountReferenceSchema.index({ discountName: 1 });
+const DiscountReference = mongoose.model('DiscountReference', discountReferenceSchema);
+
+const salesTargetSchema = new mongoose.Schema({
+    targetDate: { type: String, required: true, unique: true },
+    targetAmount: { type: Number, required: true, min: 0.01, max: 1000000000 },
+    setBy: { type: String, required: true, trim: true },
+    updatedAt: { type: Date, default: Date.now }
+});
+const SalesTarget = mongoose.model('SalesTarget', salesTargetSchema);
+
+const taxDiscountSettingsSchema = new mongoose.Schema({
+    _id: { type: String, default: 'tax-discount-policy' },
+    vatRate: { type: Number, default: 12, min: 0, max: 100 },
+    pricesVatInclusive: { type: Boolean, default: true },
+    maxEligibleItemsPerId: { type: Number, default: 1, min: 1, max: 1000 }
+});
+const TaxDiscountSettings = mongoose.model('TaxDiscountSettings', taxDiscountSettingsSchema);
 
 // Owner email alerts — a single document holding recipient emails, alert
 // toggles, and the dedup state (per-item low-stock and per-day summary).
@@ -360,15 +507,14 @@ function normalizePaymentMethod(value) {
 }
 
 function normalizeWastePayload(input) {
-    const quantity = Math.max(0.001, Number(input.quantity) || 0);
-    const price = Math.max(0, Number(input.price) || 0);
+    const quantity = Number(input.quantity);
     return {
         productName: String(input.productName || "").trim() || "Unknown Item",
         category: String(input.category || "Uncategorized").trim() || "Uncategorized",
         cashier: String(input.cashier || "").trim(),
         quantity,
-        price,
-        totalCost: Number((quantity * price).toFixed(2)),
+        price: 0,
+        totalCost: 0,
         reason: String(input.reason || "Other").trim() || "Other",
         note: String(input.note || "").trim().slice(0, 300),
         classification: input.classification || 'Spillage / Preparation Waste',
@@ -427,19 +573,41 @@ function inventoryFromPayload(input, product, existing) {
     };
     const minStock = Number.isFinite(Number(input.minStock)) ? Math.max(0, Number(input.minStock)) : (Number.isFinite(Number(src.minStock)) ? Math.max(0, Number(src.minStock)) : 10);
     const maxStock = Number.isFinite(Number(input.maxStock)) ? Math.max(minStock, Number(input.maxStock)) : (Number.isFinite(Number(src.maxStock)) ? Math.max(minStock, Number(src.maxStock)) : Math.max(minStock, 50));
+    const itemType = ['Perishable', 'Non-Perishable'].includes(input.itemType)
+        ? input.itemType
+        : (['Perishable', 'Non-Perishable'].includes(src.itemType) ? src.itemType : 'Perishable');
+    const reorderThreshold = pickNum('reorderThreshold')
+        ?? pickNum('lowStockThreshold')
+        ?? pickNum('minStock')
+        ?? Math.max(0, Number(src.reorderThreshold ?? src.lowStockThreshold ?? 10));
     return {
         productName: String(input.productName || src.productName || src.name || "").trim() || "Unknown Item",
         category: String(input.category || src.category || "").trim() || "Uncategorized",
+        unit: ['g', 'mL', 'pcs', 'packs'].includes(input.unit)
+            ? input.unit
+            : (['g', 'mL', 'pcs', 'packs'].includes(src.unit) ? src.unit : 'pcs'),
         price: pickNum("price"),
         stock: pickNum("stock"),
+        kitchenStock: Number.isFinite(Number(input.kitchenStock))
+            ? Math.max(0, Number(input.kitchenStock))
+            : Math.max(0, Number(src.kitchenStock) || 0),
+        fallbackToInventory: input.fallbackToInventory === undefined
+            ? src.fallbackToInventory !== false
+            : Boolean(input.fallbackToInventory),
+        itemType,
+        rotationRule: itemType === 'Perishable' ? 'FEFO' : 'FIFO',
+        storageLocation: String(input.storageLocation ?? src.storageLocation ?? 'Main Storage').trim().slice(0, 100) || 'Main Storage',
+        supplierName: String(input.supplierName ?? src.supplierName ?? '').trim().slice(0, 120),
         minStock,
         maxStock,
         status: input.status || src.status || 'Available',
         preparationStation: inferPreparationStation(input.preparationStation || src.preparationStation || src.prepStation || "", String(input.category || src.category || "").trim()),
-        lowStockThreshold: pickNum("lowStockThreshold"),
+        lowStockThreshold: reorderThreshold,
+        reorderThreshold,
         unitsPerSale: Number.isFinite(Number(input.unitsPerSale))
             ? Math.max(0, Number(input.unitsPerSale))
             : (Number.isFinite(Number(src.unitsPerSale)) ? Math.max(0, Number(src.unitsPerSale)) : 1),
+        lastUsedAt: src.lastUsedAt || null,
         menuProductIds: linkedIds,
         menuProductId: linkedIds[0] || null
     };
@@ -455,7 +623,11 @@ async function syncProductsFromInventory(productIds) {
 
         const availableStock = Math.max(0, Math.min(...await Promise.all(supplies.map(async supply => {
             const units = Math.max(0.001, Number(supply.unitsPerSale) || 1);
-            return Math.floor(await usableInventoryQuantity(supply) / units);
+            const kitchenStock = Math.max(0, Number(supply.kitchenStock) || 0);
+            const availableQuantity = supply.fallbackToInventory === false
+                ? kitchenStock
+                : await usableInventoryQuantity(supply) + kitchenStock;
+            return Math.floor(availableQuantity / units);
         }))));
         await Product.findOneAndUpdate(idMatchFilter(productId), {
             $set: {
@@ -463,6 +635,146 @@ async function syncProductsFromInventory(productIds) {
                 status: availableStock > 0 ? "Available" : "Out of Stock"
             }
         });
+    }
+}
+
+function broadcastReplenishmentEvent(notification) {
+    const message = `event: replenishment\ndata: ${JSON.stringify(notification)}\n\n`;
+    for (const client of replenishmentClients) {
+        try {
+            client.write(message);
+            client.flush?.();
+        } catch (err) {
+            replenishmentClients.delete(client);
+        }
+    }
+}
+
+async function persistAndBroadcastReplenishmentAlert({ itemId, itemName, remainingStock, threshold, itemKind = 'Inventory' }) {
+    const status = remainingStock <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK';
+    const record = await ReplenishmentAlert.create({
+        itemKind,
+        itemId: String(itemId),
+        itemName: String(itemName),
+        remainingStock,
+        threshold,
+        status
+    });
+    const alert = {
+        type: 'REPLENISH_ALERT',
+        itemKind,
+        itemId: String(itemId),
+        itemName: String(itemName),
+        remainingStock,
+        threshold,
+        status,
+        timestamp: record.timestamp.toISOString()
+    };
+    const message = `event: REPLENISH_ALERT\ndata: ${JSON.stringify(alert)}\n\n`;
+    for (const client of notificationStreamClients) {
+        try {
+            client.write(message);
+        } catch (err) {
+            notificationStreamClients.delete(client);
+        }
+    }
+
+    if (!WEB_PUSH_CONFIGURED) return alert;
+    const subscriptions = await PushSubscription.find({ role: { $in: ['Admin', 'Manager'] } });
+    const pushPayload = {
+        ...alert,
+        title: `Replenishment needed — ${alert.itemName}`,
+        body: `${alert.remainingStock} remaining · reorder point ${alert.threshold}`,
+        url: itemKind === 'Menu'
+            ? `/ADMIN/admin.html?focusMenu=${encodeURIComponent(alert.itemId)}`
+            : `/ADMIN/admin.html?focusInventory=${encodeURIComponent(alert.itemId)}&receiveStock=1`
+    };
+    const outcomes = await Promise.allSettled(subscriptions.map(async subscription => {
+        try {
+            await webpush.sendNotification(subscription.subscription, JSON.stringify(pushPayload));
+        } catch (err) {
+            if (err.statusCode === 404 || err.statusCode === 410) {
+                await PushSubscription.deleteOne({ _id: subscription._id });
+                return;
+            }
+            throw err;
+        }
+    }));
+    outcomes.forEach((outcome, index) => {
+        if (outcome.status === 'rejected') {
+            console.error(`Web Push delivery failed for subscription ${subscriptions[index]._id}:`, outcome.reason?.message || outcome.reason);
+        }
+    });
+    return alert;
+}
+
+async function inventoryUsableTotal(item) {
+    return await usableInventoryQuantity(item) + Math.max(0, Number(item.kitchenStock) || 0);
+}
+
+async function snapshotInventoryUsableStock(items) {
+    const snapshot = new Map();
+    for (const item of items || []) {
+        if (item && item._id) snapshot.set(String(item._id), await inventoryUsableTotal(item));
+    }
+    return snapshot;
+}
+
+async function notifyInventoryThresholdCrossings(snapshot) {
+    for (const [itemId, previousStock] of snapshot || []) {
+        try {
+            const item = await InventoryItem.findOne(idMatchFilter(itemId));
+            if (!item) continue;
+            const remainingStock = await inventoryUsableTotal(item);
+            const threshold = Math.max(0, Number(item.reorderThreshold ?? item.lowStockThreshold ?? item.minStock ?? 10) || 0);
+            const crossedThreshold = previousStock > threshold && remainingStock <= threshold;
+            const reachedZero = previousStock > 0 && remainingStock <= 0;
+            if (!crossedThreshold && !reachedZero) continue;
+            await persistAndBroadcastReplenishmentAlert({
+                itemId: item._id,
+                itemName: item.productName,
+                remainingStock,
+                threshold
+            });
+        } catch (err) {
+            console.error(`Replenishment alert failed for inventory item ${itemId}:`, err.message);
+        }
+    }
+}
+
+async function notifyReplenishmentThresholdCrossing(productId, previousStock) {
+    const product = await Product.findOne(idMatchFilter(productId))
+        .select('_id name stock lowStockThreshold');
+    if (!product) return;
+    const supplies = await InventoryItem.find({
+        $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
+    }).select('_id').lean();
+    if (supplies.length) return;
+    const threshold = Math.max(0, Number(product.lowStockThreshold) || 0);
+    const previous = Number(previousStock);
+    const current = Number(product.stock) || 0;
+    const crossedThreshold = Number.isFinite(previous) && previous > threshold && current <= threshold;
+    const reachedZero = Number.isFinite(previous) && previous > 0 && current <= 0;
+    if (!crossedThreshold && !reachedZero) return;
+    await persistAndBroadcastReplenishmentAlert({
+        itemId: product._id,
+        itemName: product.name,
+        remainingStock: current,
+        threshold,
+        itemKind: 'Menu'
+    });
+}
+
+async function snapshotMenuStock(productIds) {
+    const ids = [...new Set((productIds || []).filter(isValidObjectId).map(String))];
+    const products = await Product.find({ _id: { $in: ids } }).select('_id stock').lean();
+    return new Map(products.map(product => [String(product._id), Number(product.stock) || 0]));
+}
+
+function notifySnapshotThresholdCrossings(snapshot) {
+    for (const [productId, stock] of snapshot) {
+        notifyReplenishmentThresholdCrossing(productId, stock)
+            .catch(err => console.error('Replenishment notification failed:', err.message));
     }
 }
 
@@ -476,12 +788,19 @@ function isBatchUsable(batch, today = inventoryDayStart()) {
     return !batch.expirationDate || new Date(batch.expirationDate) >= today;
 }
 
-function sortInventoryBatches(batches) {
+function sortInventoryBatches(batches, item) {
+    if (item?.rotationRule === 'FIFO' || item?.itemType === 'Non-Perishable') {
+        return batches.sort((a, b) =>
+            new Date(a.purchaseDate || 0) - new Date(b.purchaseDate || 0)
+            || String(a._id).localeCompare(String(b._id))
+        );
+    }
     return batches.sort((a, b) => {
         if (!a.expirationDate && !b.expirationDate) return new Date(a.purchaseDate) - new Date(b.purchaseDate);
         if (!a.expirationDate) return 1;
         if (!b.expirationDate) return -1;
-        return new Date(a.expirationDate) - new Date(b.expirationDate);
+        return new Date(a.expirationDate) - new Date(b.expirationDate)
+            || new Date(a.purchaseDate || 0) - new Date(b.purchaseDate || 0);
     });
 }
 
@@ -494,6 +813,9 @@ async function ensureInventoryBatchCoverage(item) {
             remainingQuantity: Number(item.stock),
             unitCost: Number(item.price) || 0,
             expirationDate: null,
+            batchNumber: '',
+            supplierName: item.supplierName || '',
+            storageLocation: item.storageLocation || 'Main Storage',
             remarks: 'Opening balance'
         });
         batches = await InventoryBatch.find({ itemId: String(item._id) });
@@ -504,7 +826,10 @@ async function ensureInventoryBatchCoverage(item) {
 async function usableInventoryQuantity(item) {
     const batches = await ensureInventoryBatchCoverage(item);
     if (!batches.length) return Math.max(0, Number(item.stock) || 0);
-    return batches.reduce((total, batch) => total + (isBatchUsable(batch) ? Number(batch.remainingQuantity) || 0 : 0), 0);
+    return batches.reduce((total, batch) =>
+        total + (batch.classification === 'Good / Usable Stock' && isBatchUsable(batch)
+            ? Number(batch.remainingQuantity) || 0
+            : 0), 0);
 }
 
 async function refreshInventoryStock(item) {
@@ -523,33 +848,40 @@ async function createInventoryBatch(item, options = {}) {
     const expirationDate = options.expirationDate === undefined || options.expirationDate === null || options.expirationDate === ''
         ? null
         : new Date(options.expirationDate);
+    const purchaseDate = options.purchaseDate ? new Date(options.purchaseDate) : new Date();
     if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Batch quantity must be above zero.');
     if (!Number.isFinite(unitCost) || unitCost < 0) throw new Error('Unit cost must be zero or greater.');
+    if (Number.isNaN(purchaseDate.getTime())) throw new Error('Date received is invalid.');
     if (expirationDate && Number.isNaN(expirationDate.getTime())) throw new Error('Expiration date is invalid.');
 
     const batch = await InventoryBatch.create({
         itemId: String(item._id),
-        purchaseDate: options.purchaseDate ? new Date(options.purchaseDate) : new Date(),
+        classification: options.classification || 'Good / Usable Stock',
+        batchNumber: String(options.batchNumber || '').trim().slice(0, 80),
+        supplierName: String(options.supplierName || item.supplierName || '').trim().slice(0, 120),
+        storageLocation: String(options.storageLocation || item.storageLocation || 'Main Storage').trim().slice(0, 100),
+        purchaseDate,
         expirationDate,
         initialQuantity: quantity,
         remainingQuantity: quantity,
         unitCost,
         remarks: String(options.remarks || '').trim().slice(0, 300)
     });
-    await refreshInventoryStock(item);
+    if (batch.classification === 'Good / Usable Stock') await refreshInventoryStock(item);
     return batch;
 }
 
 async function consumeInventoryBatches(item, quantity, options = {}) {
     let batches = await ensureInventoryBatchCoverage(item);
     const today = inventoryDayStart();
-    batches = batches.filter(batch => Number(batch.remainingQuantity) > 0 &&
+    batches = batches.filter(batch => batch.classification === 'Good / Usable Stock'
+        && Number(batch.remainingQuantity) > 0 &&
         (options.batchId
             ? String(batch._id) === String(options.batchId)
             : options.expiredOnly
                 ? Boolean(batch.expirationDate) && !isBatchUsable(batch, today)
                 : options.includeExpired || isBatchUsable(batch, today)));
-    sortInventoryBatches(batches);
+    sortInventoryBatches(batches, item);
     if (batches.reduce((sum, batch) => sum + Number(batch.remainingQuantity || 0), 0) < quantity) return null;
 
     let remaining = quantity;
@@ -573,6 +905,7 @@ async function consumeInventoryBatches(item, quantity, options = {}) {
         lossValue += taken * Number(batch.unitCost || 0);
         deductions.push({ batchId: String(batch._id), quantity: taken });
     }
+    if (options.markUsed) item.lastUsedAt = new Date();
     await refreshInventoryStock(item);
     return { batches, deductions, lossValue: Number(lossValue.toFixed(2)) };
 }
@@ -594,13 +927,39 @@ async function shiftLinkedSuppliesByProductId(productId, quantity, sign) {
             : 1;
         const delta = quantity * unitsPerSale * sign;
         if (delta < 0) {
-            const consumed = await consumeInventoryBatches(item, Math.abs(delta));
+            const consumed = await consumeInventoryBatches(item, Math.abs(delta), { markUsed: true });
             if (!consumed) throw new Error(`Not enough unexpired stock for ${item.productName}.`);
         } else if (delta > 0) {
             await createInventoryBatch(item, { quantity: delta, unitCost: item.price, remarks: 'Stock restored' });
         }
     }));
     return supplies;
+}
+
+async function restoreOrderSupplyUsage(order, productId) {
+    const usages = (order.stockUsage || []).filter(usage => String(usage.menuProductId) === String(productId));
+    if (!usages.length) return false;
+    const refreshedProductIds = [];
+    for (const usage of usages) {
+        const item = await InventoryItem.findById(usage.inventoryItemId);
+        if (!item) continue;
+        if (Number(usage.kitchenQuantity) > 0) {
+            await InventoryItem.updateOne(
+                { _id: item._id },
+                { $inc: { kitchenStock: Number(usage.kitchenQuantity) } }
+            );
+        }
+        for (const deduction of usage.batchDeductions || []) {
+            await InventoryBatch.updateOne(
+                { _id: deduction.batchId, itemId: String(item._id) },
+                { $inc: { remainingQuantity: Number(deduction.quantity) } }
+            );
+        }
+        await refreshInventoryStock(item);
+        refreshedProductIds.push(...(item.menuProductIds || []), item.menuProductId);
+    }
+    await syncProductsFromInventory(refreshedProductIds);
+    return true;
 }
 
 async function resolveOrderProducts(items) {
@@ -679,14 +1038,15 @@ async function normalizeOrderPayload(input) {
 
     const round2 = n => Math.round(n * 100) / 100;
     const itemProducts = await resolveOrderProducts(items);
+    for (const [index, item] of items.entries()) {
+        const product = itemProducts[index];
+        if (product) item.price = Math.max(0, Number(product.price) || 0);
+    }
 
-    const itemCategories = new Map();
     for (const [index, item] of items.entries()) {
         const product = itemProducts[index];
         const category = String(product && product.category ? product.category : item.category).trim();
         item.category = category;
-        const normalizedCategory = category.toLowerCase();
-        itemCategories.set(item, normalizedCategory);
         const productStation = String(product && product.preparationStation ? product.preparationStation : "").trim();
         if (productStation) {
             item.preparationStation = inferPreparationStation(productStation, category);
@@ -695,57 +1055,147 @@ async function normalizeOrderPayload(input) {
         }
     }
 
+    const taxPolicy = await TaxDiscountSettings.findById('tax-discount-policy').lean()
+        || { vatRate: 12, pricesVatInclusive: true, maxEligibleItemsPerId: 1 };
+    const vatRate = Number(taxPolicy.vatRate) || 0;
+    const vatMultiplier = 1 + vatRate / 100;
     const computedSubtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
-    const eligibleDrinks = items.filter(item => {
-        const category = itemCategories.get(item) || "";
-        return isDrinkCategoryName(category) || isDrinkCategoryName(item.name) || item.preparationStation === 'Barista';
-    });
-    const eligibleFoods = items.filter(item => {
-        const category = itemCategories.get(item) || "";
-        return isFoodCategoryName(category) || isFoodCategoryName(item.name) || item.preparationStation === 'Kitchen';
-    });
-    const topDrink = eligibleDrinks.sort((a, b) => (b.price * b.quantity) - (a.price * a.quantity))[0];
-    const topFood = eligibleFoods.sort((a, b) => (b.price * b.quantity) - (a.price * a.quantity))[0];
-    const discountableSubtotal = topDrink
-        ? (topDrink.price * topDrink.quantity) + (topFood ? topFood.price * topFood.quantity : 0)
+    const subtotal = round2(computedSubtotal);
+    const rawDiscountRef = String(input.discountReferenceId || input.discountType || "").trim();
+    let discountRef = null;
+    if (rawDiscountRef) {
+        await ensureDefaultDiscountReferences();
+        discountRef = isValidObjectId(rawDiscountRef)
+            ? await DiscountReference.findById(rawDiscountRef)
+            : await DiscountReference.findOne({
+                discountName: { $regex: `^${rawDiscountRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+                status: 'Active'
+            });
+        if (!discountRef && rawDiscountRef.toLowerCase() === 'senior') {
+            discountRef = await DiscountReference.findOne({ discountName: /^Senior Citizen$/i, status: 'Active' });
+        }
+        if (!discountRef || discountRef.status !== 'Active') {
+            throw new Error('Selected discount is not active or no longer exists.');
+        }
+    }
+
+    const discountIds = Array.isArray(input.discountIds)
+        ? input.discountIds.map(value => String(value || '').trim()).filter(Boolean)
+        : String(input.discountId || '').split(/[\n,;]+/).map(value => value.trim()).filter(Boolean);
+    const discountCustomerNames = Array.isArray(input.discountCustomerNames)
+        ? input.discountCustomerNames.map(value => String(value || '').trim())
+        : String(input.discountName || '').split(/[\n,;]+/).map(value => value.trim()).filter(Boolean);
+    if (discountRef?.requiresIdAndName) {
+        if (!discountIds.length || discountIds.some(value => value.length > 40)
+            || discountCustomerNames.length !== discountIds.length
+            || discountCustomerNames.some(value => !value || value.length > 80)) {
+            throw new Error('Enter a valid ID number and customer name for each ID.');
+        }
+        if (new Set(discountIds.map(value => value.toLowerCase())).size !== discountIds.length) {
+            throw new Error('Each qualifying ID number must be unique.');
+        }
+    }
+
+    const discountCategories = discountRef?.applicableScope === 'specific_categories'
+        ? await Category.find({ _id: { $in: discountRef.categoryIds || [] }, scope: 'Menu' }).select('name').lean()
+        : [];
+    const eligibleCategories = new Set(discountCategories.map(category => category.name.toLowerCase()));
+    const isEligible = item => !discountRef
+        || discountRef.applicableScope === 'all_items'
+        || eligibleCategories.has(String(item.category || '').toLowerCase());
+    const maxItemsPerId = discountRef
+        ? Number(discountRef.maxItemsPerId) || Number(taxPolicy.maxEligibleItemsPerId) || 1
         : 0;
-    const rawDiscountType = String(input.discountType || "").trim();
-    if (rawDiscountType && rawDiscountType !== "Senior") {
-        throw new Error('Unknown discount type. Supported: "Senior".');
+    const idCount = discountRef?.requiresIdAndName ? discountIds.length : 1;
+    let remainingEligibleUnits = discountRef
+        ? Math.min(100000, maxItemsPerId * idCount)
+        : 0;
+    const discountedUnits = new Map();
+    const eligibleItemLines = items
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => isEligible(item))
+        .sort((a, b) => b.item.price - a.item.price || a.index - b.index);
+    for (const { item, index } of eligibleItemLines) {
+        const count = discountRef
+            ? Math.min(item.quantity, remainingEligibleUnits)
+            : 0;
+        discountedUnits.set(index, count);
+        remainingEligibleUnits -= count;
+        if (discountRef && remainingEligibleUnits <= 0) break;
     }
-    const discountType = rawDiscountType === "Senior" ? "Senior" : "";
-    const payloadExtra = {};
-    let discountRate = 0;
+    const eligibleGross = items.reduce((sum, item, index) =>
+        sum + item.price * (discountedUnits.get(index) || 0), 0);
+    const discountType = discountRef ? discountRef.discountName : '';
+    const discountRate = discountRef?.discountType === 'percentage' ? Number(discountRef.discountValue) / 100 : 0;
     let discountAmount = 0;
-    let subtotal = computedSubtotal;
-    let total = Number.isFinite(Number(input.total)) && Number(input.total) > 0
-        ? Number(input.total)
-        : computedSubtotal;
+    let lessVat = 0;
+    let vatExemptSales = 0;
+    let vatableSales = 0;
+    let vatAmount = 0;
+    let total = 0;
 
-    if (discountType === "Senior") {
-        const discountId = String(input.discountId || "").trim();
-        const discountName = String(input.discountName || "").trim();
-        if (!discountId || !discountName) {
-            throw new Error('The Senior discount requires the SC/PWD ID and the customer name.');
-        }
-        if (discountId.length > 40 || discountName.length > 80) {
-            throw new Error('The SC/PWD ID or customer name is too long.');
-        }
-        payloadExtra.discountId = discountId;
-        payloadExtra.discountName = discountName;
+    if (discountRef?.isVatExempt) {
+        let eligibleBase = 0;
+        for (const [index, item] of items.entries()) {
+            const discountedCount = discountedUnits.get(index) || 0;
+            const exemptGross = item.price * discountedCount;
+            const remainingGross = item.price * (item.quantity - discountedCount);
+            const exemptBase = taxPolicy.pricesVatInclusive && vatMultiplier > 0
+                ? exemptGross / vatMultiplier
+                : exemptGross;
+            lessVat += exemptGross - exemptBase;
+            vatExemptSales += exemptBase;
+            eligibleBase += exemptBase;
 
-        if (!topDrink) {
-            discountRate = 0;
-            discountAmount = 0;
-            subtotal = computedSubtotal;
-            total = subtotal;
-        } else {
-            discountRate = 0.2;
-            subtotal = computedSubtotal;
-            discountAmount = round2(discountableSubtotal * discountRate);
-            total = round2(subtotal - discountAmount);
+            if (taxPolicy.pricesVatInclusive) {
+                const regularBase = vatMultiplier > 0 ? remainingGross / vatMultiplier : remainingGross;
+                vatableSales += regularBase;
+                vatAmount += remainingGross - regularBase;
+                total += remainingGross;
+            } else {
+                vatableSales += remainingGross;
+                vatAmount += remainingGross * (vatRate / 100);
+                total += remainingGross * vatMultiplier;
+            }
+        }
+        discountAmount = discountRef.discountType === 'percentage'
+            ? eligibleBase * discountRate
+            : Math.min(eligibleBase, Number(discountRef.discountValue) || 0);
+        total += eligibleBase - discountAmount;
+    } else {
+        const applicableDiscount = !discountRef ? 0
+            : discountRef.discountType === 'percentage'
+                ? eligibleGross * discountRate
+                : Math.min(eligibleGross, Number(discountRef.discountValue) || 0);
+        discountAmount = applicableDiscount;
+        for (const [index, item] of items.entries()) {
+            const itemGross = item.price * item.quantity;
+            const discountedGross = item.price * (discountedUnits.get(index) || 0);
+            const itemDiscount = discountedGross > 0 && eligibleGross > 0
+                ? applicableDiscount * (discountedGross / eligibleGross)
+                : 0;
+            const remainingGross = Math.max(0, itemGross - itemDiscount);
+            if (taxPolicy.pricesVatInclusive) {
+                const itemBase = vatMultiplier > 0 ? remainingGross / vatMultiplier : remainingGross;
+                vatableSales += itemBase;
+                vatAmount += remainingGross - itemBase;
+                total += remainingGross;
+            } else {
+                vatableSales += remainingGross;
+                vatAmount += remainingGross * (vatRate / 100);
+                total += remainingGross * vatMultiplier;
+            }
         }
     }
+    discountAmount = round2(discountAmount);
+    lessVat = round2(lessVat);
+    vatExemptSales = round2(vatExemptSales);
+    vatableSales = round2(vatableSales);
+    vatAmount = round2(vatAmount);
+    total = round2(total);
+
+    const discountId = discountIds.join(', ');
+    const discountName = discountCustomerNames.join(', ');
 
     const paymentMethod = normalizePaymentMethod(input.paymentMethod);
     const rawReferenceNo = String(input.referenceNo || "").trim();
@@ -769,10 +1219,20 @@ async function normalizeOrderPayload(input) {
         total,
         subtotal,
         discountType,
+        discountReferenceId: discountRef ? String(discountRef._id) : '',
         discountRate,
         discountAmount,
-        discountId: payloadExtra.discountId || "",
-        discountName: payloadExtra.discountName || "",
+        discountId,
+        discountName,
+        discountIds,
+        discountCustomerNames,
+        isVatExempt: Boolean(discountRef?.isVatExempt),
+        vatRate,
+        vatableSales,
+        vatAmount,
+        vatExemptSales,
+        lessVat,
+        taxBreakdownVersion: 1,
         tendered: Math.max(0, Number(input.tendered) || 0),
         change: Math.max(0, Number(input.change) || 0)
     };
@@ -840,12 +1300,14 @@ function jwtExpiresAt() {
  * Attaches req.user = { id, username, role } from the verified token and
  * req.session = the matching Session row.
  */
-function requireRoles(roles) {
+function requireRoles(roles, { allowQueryToken = false } = {}) {
     const roleList = Array.isArray(roles) ? roles : (roles ? [roles] : []);
     const allowed = roleList.length ? new Set(roleList) : null;
     return async (req, res, next) => {
         const header = req.headers.authorization || "";
-        const token = header.startsWith("Bearer ") ? header.slice(7).trim() : null;
+        const token = header.startsWith("Bearer ")
+            ? header.slice(7).trim()
+            : allowQueryToken ? String(req.query.token || "").trim() : null;
         if (!token) {
             return res.status(401).json({ error: 'Authentication required. Please log in.' });
         }
@@ -882,8 +1344,8 @@ function requireRoles(roles) {
 }
 
 // Backward-compatible name used by the existing route declarations.
-function authRequired(roles) {
-    return requireRoles(roles);
+function authRequired(roles, options) {
+    return requireRoles(roles, options);
 }
 
 async function verifyManagerOverride(req) {
@@ -1152,6 +1614,113 @@ app.get('/api/health', (req, res) => {
     });
 });
 
+app.get('/api/push/public-key', authRequired(), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ configured: WEB_PUSH_CONFIGURED, publicKey: VAPID_PUBLIC_KEY || '' });
+});
+
+app.post('/api/push/subscriptions', authRequired(), async (req, res) => {
+    try {
+        if (!WEB_PUSH_CONFIGURED) {
+            return res.status(503).json({ error: 'Web Push is not configured. Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT on the server.' });
+        }
+        const subscription = req.body?.subscription || {};
+        const endpoint = String(subscription.endpoint || '').trim();
+        const p256dh = String(subscription.keys?.p256dh || '').trim();
+        const auth = String(subscription.keys?.auth || '').trim();
+        let endpointUrl;
+        try { endpointUrl = new URL(endpoint); } catch { endpointUrl = null; }
+        if (!endpointUrl || endpointUrl.protocol !== 'https:' || endpoint.length > 2048
+            || !p256dh || p256dh.length > 256 || !auth || auth.length > 256) {
+            return res.status(400).json({ error: 'A valid HTTPS push subscription with encryption keys is required.' });
+        }
+        const endpointHash = crypto.createHash('sha256').update(endpoint).digest('hex');
+        await PushSubscription.findOneAndUpdate(
+            { endpointHash },
+            {
+                $set: {
+                    userId: req.user.id,
+                    username: req.user.username,
+                    role: req.user.role,
+                    subscription: {
+                        endpoint,
+                        expirationTime: Number.isFinite(Number(subscription.expirationTime))
+                            ? Number(subscription.expirationTime)
+                            : null,
+                        keys: { p256dh, auth }
+                    }
+                },
+                $setOnInsert: { endpointHash, createdAt: new Date() }
+            },
+            { upsert: true, new: true, runValidators: true }
+        );
+        res.status(201).json({ success: true });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/push/subscriptions', authRequired(), async (req, res) => {
+    try {
+        const endpoint = String(req.body?.endpoint || '').trim();
+        if (!endpoint) return res.status(400).json({ error: 'Push subscription endpoint is required.' });
+        const endpointHash = crypto.createHash('sha256').update(endpoint).digest('hex');
+        const result = await PushSubscription.deleteOne({ endpointHash, userId: req.user.id });
+        res.json({ success: true, deleted: result.deletedCount });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/notifications', authRequired(), async (req, res) => {
+    try {
+        const requestedLimit = Number.parseInt(req.query.limit, 10);
+        const limit = Number.isInteger(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 25;
+        const alerts = await ReplenishmentAlert.find({}).sort({ timestamp: -1 }).limit(limit).lean();
+        res.set('Cache-Control', 'no-store');
+        res.json(Array.isArray(alerts) ? alerts : []);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/notifications/stream', authRequired(null, { allowQueryToken: true }), (req, res) => {
+    res.status(200).set({
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no'
+    });
+    res.flushHeaders();
+    res.write(': connected\n\n');
+    notificationStreamClients.add(res);
+    const heartbeat = setInterval(() => {
+        if (!res.writableEnded) {
+            res.write(': heartbeat\n\n');
+            res.flush?.();
+        }
+    }, 25000);
+    req.on('close', () => {
+        clearInterval(heartbeat);
+        notificationStreamClients.delete(res);
+    });
+});
+
+app.get('/api/events/replenishment', authRequired(), (req, res) => {
+    res.status(200).set({
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no'
+    });
+    res.flushHeaders();
+    res.write(': connected\n\n');
+    replenishmentClients.add(res);
+    const heartbeat = setInterval(() => {
+        if (!res.writableEnded) res.write(': keep-alive\n\n');
+    }, 25000);
+    req.on('close', () => {
+        clearInterval(heartbeat);
+        replenishmentClients.delete(res);
+    });
+});
+
 // ---------------------- ORDER ENDPOINTS (CASHIER / ADMIN) ----------------------
 app.get('/api/orders', authRequired(), async (req, res) => {
     try {
@@ -1178,6 +1747,30 @@ app.get('/api/orders', authRequired(), async (req, res) => {
         }
         res.json(await find);
     } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/dashboard/metrics', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const [summary] = await Order.aggregate([
+            { $match: { status: 'Completed' } },
+            {
+                $group: {
+                    _id: null,
+                    totalRevenue: { $sum: { $ifNull: ['$total', 0] } },
+                    completedOrders: { $sum: 1 },
+                    averageOrderValue: { $avg: { $ifNull: ['$total', 0] } }
+                }
+            }
+        ]);
+        res.set('Cache-Control', 'no-store');
+        res.json({
+            totalRevenue: Number(summary?.totalRevenue || 0),
+            completedOrders: Number(summary?.completedOrders || 0),
+            averageOrderValue: Number(summary?.averageOrderValue || 0)
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
 // Place an order. Validates and deducts menu stock atomically per item —
@@ -1216,6 +1809,8 @@ app.post('/api/orders', authRequired(), async (req, res) => {
         }
         const reservations = [];
         const shortages = [];
+        const stockBeforeOrder = new Map();
+        const inventoryStockBeforeOrder = new Map();
         const restoreReservations = async () => {
             for (const reservation of reservations.reverse()) {
                 if (reservation.kind === 'product') {
@@ -1231,6 +1826,12 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         );
                     }
                 } else {
+                    if (reservation.kitchenQuantity > 0) {
+                        await InventoryItem.updateOne(
+                            { _id: reservation.id },
+                            { $inc: { kitchenStock: reservation.kitchenQuantity } }
+                        );
+                    }
                     for (const deduction of reservation.batchDeductions || []) {
                         await InventoryBatch.updateOne(
                             { _id: deduction.batchId, itemId: String(reservation.id) },
@@ -1245,12 +1846,13 @@ app.post('/api/orders', authRequired(), async (req, res) => {
 
         try {
             for (const [productId, quantity] of quantities) {
-                const product = await Product.findOne(idMatchFilter(productId)).select('_id name stock status');
+                const product = await Product.findOne(idMatchFilter(productId)).select('_id name stock status lowStockThreshold');
                 if (!product) {
                     const error = new Error('A selected menu item no longer exists. Refresh the menu and try again.');
                     error.statusCode = 409;
                     throw error;
                 }
+                stockBeforeOrder.set(String(product._id), Number(product.stock) || 0);
                 const name = product.name;
                 if (['out of stock', 'sold out'].includes(String(product.status || '').toLowerCase())) {
                     shortages.push({ name, available: Number(product.stock) || 0, requested: quantity });
@@ -1290,32 +1892,54 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         : 1;
                     const needed = quantity * unitsPerSale;
                     if (needed <= 0) continue;
+                    if (!inventoryStockBeforeOrder.has(String(supply._id))) {
+                        inventoryStockBeforeOrder.set(String(supply._id), await inventoryUsableTotal(supply));
+                    }
                     await refreshInventoryStock(supply);
-                    const available = Number(supply.stock) || 0;
-                    if (available < needed) {
+                    const kitchenAvailable = Math.max(0, Number(supply.kitchenStock) || 0);
+                    const kitchenQuantity = Math.min(needed, kitchenAvailable);
+                    const inventoryQuantity = needed - kitchenQuantity;
+                    const available = kitchenAvailable + Number(supply.stock || 0);
+                    if ((supply.fallbackToInventory === false && inventoryQuantity > 0)
+                        || Number(supply.stock || 0) < inventoryQuantity) {
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
-                            available,
+                            available: supply.fallbackToInventory === false ? kitchenAvailable : available,
                             requested: needed
                         });
                         break;
                     }
                     const reserved = await InventoryItem.updateOne(
-                        { _id: supply._id, stock: { $gte: needed } },
-                        { $inc: { stock: -needed } }
+                        {
+                            _id: supply._id,
+                            kitchenStock: { $gte: kitchenQuantity },
+                            stock: { $gte: inventoryQuantity }
+                        },
+                        {
+                            $inc: { kitchenStock: -kitchenQuantity, stock: -inventoryQuantity },
+                            $set: { lastUsedAt: new Date() }
+                        }
                     );
                     if (!reserved.modifiedCount) {
-                        const current = await InventoryItem.findById(supply._id).select('stock');
+                        const current = await InventoryItem.findById(supply._id).select('stock kitchenStock');
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
-                            available: Math.min(available, Number(current && current.stock) || 0),
+                            available: Math.min(
+                                available,
+                                Number(current && current.stock || 0) + Number(current && current.kitchenStock || 0)
+                            ),
                             requested: needed
                         });
                         break;
                     }
-                    const consumed = await consumeInventoryBatches(supply, needed);
+                    const consumed = inventoryQuantity > 0
+                        ? await consumeInventoryBatches(supply, inventoryQuantity)
+                        : { deductions: [] };
                     if (!consumed) {
-                        await InventoryItem.updateOne({ _id: supply._id }, { $inc: { stock: needed } });
+                        await InventoryItem.updateOne(
+                            { _id: supply._id },
+                            { $inc: { stock: inventoryQuantity, kitchenStock: kitchenQuantity } }
+                        );
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
                             available: 0,
@@ -1326,7 +1950,9 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                     reservations.push({
                         kind: 'inventory',
                         id: supply._id,
-                        quantity: needed,
+                        menuProductId: String(product._id),
+                        kitchenQuantity,
+                        inventoryQuantity,
                         batchDeductions: consumed.deductions
                     });
                 }
@@ -1348,6 +1974,15 @@ app.post('/api/orders', authRequired(), async (req, res) => {
 
         // Stock is reserved before the order insert. If an offline retry wins
         // the unique-key race, release this request's reservation.
+        payload.stockUsage = reservations
+            .filter(reservation => reservation.kind === 'inventory')
+            .map(reservation => ({
+                inventoryItemId: String(reservation.id),
+                menuProductId: reservation.menuProductId || '',
+                kitchenQuantity: reservation.kitchenQuantity || 0,
+                inventoryQuantity: reservation.inventoryQuantity || 0,
+                batchDeductions: reservation.batchDeductions || []
+            }));
         let newOrder = new Order(payload);
         try {
             newOrder = await newOrder.save();
@@ -1368,11 +2003,15 @@ app.post('/api/orders', authRequired(), async (req, res) => {
         // Synchronize menu availability after reserving any linked supplies.
         const linkedProductIds = [...quantities.keys()];
         await syncProductsFromInventory(linkedProductIds);
+        notifyInventoryThresholdCrossings(inventoryStockBeforeOrder)
+            .catch(err => console.error('Inventory replenishment alert failed after checkout:', err.message));
         for (const productId of linkedProductIds) {
             await Product.updateOne(
                 { $and: [idMatchFilter(productId), { stock: { $lte: 0 } }] },
                 { $set: { status: "Out of Stock" } }
             );
+            notifyReplenishmentThresholdCrossing(productId, stockBeforeOrder.get(String(productId)))
+                .catch(err => console.error('Replenishment notification failed:', err.message));
         }
 
         console.log(`Order persisted: receipt ${payload.receiptId}, id ${newOrder._id}, database ${mongoose.connection.db?.databaseName || 'unknown'}`);
@@ -1382,7 +2021,7 @@ app.post('/api/orders', authRequired(), async (req, res) => {
         for (const item of payload.items) {
             if (!item.productId) continue;
             const product = await Product.findOne(idMatchFilter(item.productId)).select('name stock lowStockThreshold');
-            if (product && Number(product.stock) < Number(product.lowStockThreshold)) {
+            if (product && Number(product.stock) <= Number(product.lowStockThreshold)) {
                 trySendLowStockAlert(product).catch(err => console.error('Low-stock email failed:', err.message));
             }
         }
@@ -1430,15 +2069,23 @@ const voidOrderHandler = async (req, res) => {
 
         // Claim the state transition before restoring stock so concurrent
         // void/refund requests cannot return the same inventory twice.
+        const restoredUsageProducts = new Set();
         for (const [index, item] of (voidedOrder.items || []).entries()) {
             const product = itemProducts[index];
             if (!product) continue;
             await Product.updateOne(idMatchFilter(product._id), { $inc: { stock: item.quantity } });
             // Ingredient tracking — voiding returns the linked supplies too.
-            const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
-            await syncProductsFromInventory(shifted.flatMap(supply =>
-                Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
-            ));
+            const productId = String(product._id);
+            const restored = restoredUsageProducts.has(productId)
+                ? true
+                : await restoreOrderSupplyUsage(voidedOrder, productId);
+            if (restored) restoredUsageProducts.add(productId);
+            if (!restored) {
+                const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
+                await syncProductsFromInventory(shifted.flatMap(supply =>
+                    Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
+                ));
+            }
         }
         await writeLog('order.void', req.user.username, String(voidedOrder._id),
             `Order #${voidedOrder.receiptId} voided by ${req.user.username}` +
@@ -1478,14 +2125,22 @@ app.post('/api/orders/:id/refund', authRequired(), managerOverrideLimiter, async
         );
         if (!refundedOrder) return res.status(409).json({ error: 'Order was already changed by another request.' });
 
+        const restoredUsageProducts = new Set();
         for (const [index, item] of (refundedOrder.items || []).entries()) {
             const product = itemProducts[index];
             if (!product) continue;
             await Product.updateOne(idMatchFilter(product._id), { $inc: { stock: item.quantity } });
-            const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
-            await syncProductsFromInventory(shifted.flatMap(supply =>
-                Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
-            ));
+            const productId = String(product._id);
+            const restored = restoredUsageProducts.has(productId)
+                ? true
+                : await restoreOrderSupplyUsage(refundedOrder, productId);
+            if (restored) restoredUsageProducts.add(productId);
+            if (!restored) {
+                const shifted = await shiftLinkedSuppliesByProductId(product._id, item.quantity, 1);
+                await syncProductsFromInventory(shifted.flatMap(supply =>
+                    Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
+                ));
+            }
         }
         await writeLog(
             'order.refund',
@@ -1583,6 +2238,251 @@ app.delete('/api/categories/:name', authRequired(['Admin', 'Manager']), async (r
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+async function syncLegacyCategoryReferences(scope) {
+    const source = scope === 'Inventory' ? InventoryItem : Product;
+    const field = scope === 'Inventory' ? 'category' : 'category';
+    const names = await source.distinct(field);
+    for (const rawName of names) {
+        const name = normalizeCategoryName(rawName);
+        if (!name) continue;
+        const existing = await Category.findOne({
+            scope,
+            name: categoryExistsFilter(name)
+        }).select('_id');
+        if (!existing) await Category.create({ name, scope, status: 'Active' });
+    }
+}
+
+app.get('/api/reference/categories', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const scope = ['Menu', 'Inventory'].includes(req.query.scope) ? req.query.scope : null;
+        const scopes = scope ? [scope] : ['Menu', 'Inventory'];
+        for (const currentScope of scopes) await syncLegacyCategoryReferences(currentScope);
+        const query = scope ? { scope } : {};
+        if (req.query.includeInactive !== 'true') query.status = 'Active';
+        const categories = await Category.find(query).sort({ scope: 1, name: 1 }).lean();
+        res.json(Array.isArray(categories) ? categories : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/reference/menu-items', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const items = await Product.find({}).select('name category status').sort({ name: 1 }).lean();
+        res.json(Array.isArray(items) ? items : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/reference/inventory-items', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const items = await InventoryItem.find({}).select('productName category unit status').sort({ productName: 1 }).lean();
+        res.json(Array.isArray(items) ? items : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/reference/units', authRequired(['Admin', 'Manager']), (req, res) => {
+    res.json(['g', 'mL', 'pcs', 'packs']);
+});
+
+app.post('/api/reference/categories', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const name = normalizeCategoryName(req.body && req.body.name);
+        const scope = String(req.body && req.body.scope || '');
+        if (!name || !['Menu', 'Inventory'].includes(scope)) {
+            return res.status(400).json({ error: 'A category name and valid scope (Menu or Inventory) are required.' });
+        }
+        const clash = await Category.findOne({ scope, name: categoryExistsFilter(name) });
+        const source = scope === 'Inventory' ? InventoryItem : Product;
+        const usedClash = await source.findOne({ category: categoryExistsFilter(name) }).select('_id');
+        if (clash || usedClash) {
+            return res.status(409).json({ error: `The ${scope.toLowerCase()} category "${name}" already exists.` });
+        }
+        const category = await Category.create({ name, scope, status: 'Active' });
+        writeLog('category.create', req.user.username, String(category._id), `Created ${scope.toLowerCase()} category "${name}"`);
+        res.status(201).json(category);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.put('/api/reference/categories/:id', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid category reference id.' });
+        const category = await Category.findById(req.params.id);
+        if (!category) return res.status(404).json({ error: 'Category reference not found.' });
+        const name = req.body && req.body.name !== undefined
+            ? normalizeCategoryName(req.body.name)
+            : category.name;
+        const status = req.body && req.body.status !== undefined ? String(req.body.status) : category.status;
+        if (!name || !['Active', 'Inactive'].includes(status)) {
+            return res.status(400).json({ error: 'Category name and status are invalid.' });
+        }
+        const clash = await Category.findOne({
+            _id: { $ne: category._id },
+            scope: category.scope,
+            name: categoryExistsFilter(name)
+        });
+        if (clash) return res.status(409).json({ error: `The ${category.scope.toLowerCase()} category "${name}" already exists.` });
+        if (name !== category.name) {
+            const source = category.scope === 'Inventory' ? InventoryItem : Product;
+            const oldName = category.name;
+            await source.updateMany({ category: oldName }, { $set: { category: name } });
+        }
+        category.name = name;
+        category.status = status;
+        await category.save();
+        writeLog('category.update', req.user.username, String(category._id), `Updated ${category.scope.toLowerCase()} category "${name}" (${status})`);
+        res.json(category);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+async function validateDiscountCategoryIds(scope, categoryIds) {
+    const ids = [...new Set((Array.isArray(categoryIds) ? categoryIds : []).map(String))];
+    if (scope === 'all_items') return [];
+    if (!ids.length || ids.some(id => !isValidObjectId(id))) {
+        throw new Error('Choose at least one valid menu category for this discount scope.');
+    }
+    const count = await Category.countDocuments({ _id: { $in: ids }, scope: 'Menu' });
+    if (count !== ids.length) throw new Error('One or more selected menu categories no longer exist.');
+    return ids;
+}
+
+async function ensureDefaultDiscountReferences() {
+    if (await DiscountReference.countDocuments({ status: 'Active' })) return;
+    const defaults = [
+        {
+            discountName: 'Senior Citizen',
+            discountType: 'percentage',
+            discountValue: 20,
+            isVatExempt: true,
+            requiresIdAndName: true,
+            applicableScope: 'all_items',
+            status: 'Active'
+        },
+        {
+            discountName: 'PWD',
+            discountType: 'percentage',
+            discountValue: 20,
+            isVatExempt: true,
+            requiresIdAndName: true,
+            applicableScope: 'all_items',
+            status: 'Active'
+        }
+    ];
+    for (const fallback of defaults) {
+        const existing = await DiscountReference.findOne({ discountName: fallback.discountName });
+        if (existing) {
+            Object.assign(existing, fallback);
+            await existing.save();
+        } else {
+            await DiscountReference.create(fallback);
+        }
+    }
+}
+
+app.get('/api/reference/discounts', authRequired(), async (req, res) => {
+    try {
+        await ensureDefaultDiscountReferences();
+        const query = req.query.includeInactive === 'true' ? {} : { status: 'Active' };
+        const result = await DiscountReference.find(query).sort({ discountName: 1 }).lean();
+        const discounts = Array.isArray(result) ? result : [];
+        const categoryIds = [...new Set(discounts.flatMap(discount => (discount.categoryIds || []).map(String)))];
+        const categories = await Category.find({ _id: { $in: categoryIds } }).select('_id name').lean();
+        const categoryNames = new Map(categories.map(category => [String(category._id), category.name]));
+        res.json(discounts.map(discount => ({
+            ...discount,
+            categoryNames: (discount.categoryIds || []).map(id => categoryNames.get(String(id))).filter(Boolean)
+        })));
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/reference/discounts', authRequired(['Admin']), async (req, res) => {
+    try {
+        const input = req.body || {};
+        const discountName = String(input.discountName || '').trim().replace(/\s+/g, ' ');
+        const discountType = String(input.discountType || '');
+        const discountValue = Number(input.discountValue);
+        const applicableScope = String(input.applicableScope || 'all_items');
+        if (!discountName || discountName.length > 80 || !['percentage', 'fixed'].includes(discountType)
+            || !Number.isFinite(discountValue) || discountValue <= 0
+            || (discountType === 'percentage' && discountValue > 100)
+            || typeof input.isVatExempt !== 'boolean'
+            || typeof input.requiresIdAndName !== 'boolean'
+            || !['all_items', 'specific_categories'].includes(applicableScope)) {
+            return res.status(400).json({ error: 'Discount name, type, positive value, policy flags, and scope are required.' });
+        }
+        const duplicate = await DiscountReference.findOne({ discountName: { $regex: `^${discountName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
+        if (duplicate) return res.status(409).json({ error: `Discount "${discountName}" already exists.` });
+        const maxItemsPerId = input.maxItemsPerId === undefined || input.maxItemsPerId === null || input.maxItemsPerId === ''
+            ? 1
+            : Number(input.maxItemsPerId);
+        if (!Number.isInteger(maxItemsPerId) || maxItemsPerId < 1 || maxItemsPerId > 1000) {
+            return res.status(400).json({ error: 'Max discounted items per ID must be an integer from 1 to 1000.' });
+        }
+        const categoryIds = await validateDiscountCategoryIds(applicableScope, input.categoryIds);
+        const discount = await DiscountReference.create({
+            discountName,
+            discountType,
+            discountValue,
+            isVatExempt: input.isVatExempt,
+            requiresIdAndName: input.requiresIdAndName,
+            maxItemsPerId,
+            applicableScope,
+            categoryIds,
+            status: 'Active'
+        });
+        writeLog('discount.create', req.user.username, String(discount._id), `Created discount reference "${discountName}"`);
+        res.status(201).json(discount);
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.put('/api/reference/discounts/:id', authRequired(['Admin']), async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid discount reference id.' });
+        const discount = await DiscountReference.findById(req.params.id);
+        if (!discount) return res.status(404).json({ error: 'Discount reference not found.' });
+        const input = req.body || {};
+        const discountName = input.discountName === undefined
+            ? discount.discountName
+            : String(input.discountName || '').trim().replace(/\s+/g, ' ');
+        const discountType = input.discountType === undefined ? discount.discountType : String(input.discountType);
+        const discountValue = input.discountValue === undefined ? Number(discount.discountValue) : Number(input.discountValue);
+        const applicableScope = input.applicableScope === undefined ? discount.applicableScope : String(input.applicableScope);
+        const isVatExempt = input.isVatExempt === undefined ? discount.isVatExempt : input.isVatExempt;
+        const requiresIdAndName = input.requiresIdAndName === undefined ? discount.requiresIdAndName : input.requiresIdAndName;
+        const status = input.status === undefined ? discount.status : String(input.status);
+        const maxItemsPerId = input.maxItemsPerId === undefined
+            ? (Number(discount.maxItemsPerId) || 1)
+            : input.maxItemsPerId === null || input.maxItemsPerId === '' ? 1 : Number(input.maxItemsPerId);
+        if (!discountName || discountName.length > 80 || !['percentage', 'fixed'].includes(discountType)
+            || !Number.isFinite(discountValue) || discountValue <= 0
+            || (discountType === 'percentage' && discountValue > 100)
+            || typeof isVatExempt !== 'boolean' || typeof requiresIdAndName !== 'boolean'
+            || !['all_items', 'specific_categories'].includes(applicableScope)
+            || !['Active', 'Inactive'].includes(status)
+            || !Number.isInteger(maxItemsPerId) || maxItemsPerId < 1 || maxItemsPerId > 1000) {
+            return res.status(400).json({ error: 'Discount reference fields are invalid.' });
+        }
+        const duplicate = await DiscountReference.findOne({
+            _id: { $ne: discount._id },
+            discountName: { $regex: `^${discountName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' }
+        });
+        if (duplicate) return res.status(409).json({ error: `Discount "${discountName}" already exists.` });
+        const categoryIds = await validateDiscountCategoryIds(applicableScope, input.categoryIds ?? discount.categoryIds);
+        Object.assign(discount, {
+            discountName,
+            discountType,
+            discountValue,
+            isVatExempt,
+            requiresIdAndName,
+            maxItemsPerId,
+            applicableScope,
+            categoryIds,
+            status
+        });
+        await discount.save();
+        writeLog('discount.update', req.user.username, String(discount._id), `Updated discount reference "${discountName}" (${status})`);
+        res.json(discount);
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
 app.post('/api/products', authRequired(['Admin', 'Manager']), async (req, res) => {
     try {
         const { name, category, price, status, image, stock, minStock, maxStock, lowStockThreshold, preparationStation } = req.body || {};
@@ -1651,6 +2551,7 @@ app.put('/api/products/:id', authRequired(['Admin', 'Manager']), async (req, res
         }
 
         const existing = await Product.findOne(idMatchFilter(req.params.id));
+        const previousStock = Number(existing?.stock) || 0;
         if (update.stock !== undefined) {
             if (update.stock <= 0) {
                 update.status = 'Out of Stock';
@@ -1660,6 +2561,10 @@ app.put('/api/products/:id', authRequired(['Admin', 'Manager']), async (req, res
         }
         const updated = await Product.findOneAndUpdate(idMatchFilter(req.params.id), update, { new: true });
         if (!updated) return res.status(404).json({ error: 'Product not found' });
+        if (update.stock !== undefined) {
+            notifyReplenishmentThresholdCrossing(updated._id, previousStock)
+                .catch(err => console.error('Replenishment notification failed:', err.message));
+        }
 
         if (existing) {
             const bits = [];
@@ -1834,7 +2739,7 @@ app.get('/api/inventory', authRequired(), async (req, res) => {
         const items = await InventoryItem.find({});
         const result = await Promise.all(items.map(async item => {
             await refreshInventoryStock(item);
-            const batches = sortInventoryBatches(await InventoryBatch.find({ itemId: String(item._id) }));
+            const batches = sortInventoryBatches(await InventoryBatch.find({ itemId: String(item._id) }), item);
             return { ...item.toObject(), batches };
         }));
         res.json(result);
@@ -1877,7 +2782,11 @@ app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) 
             batch = await createInventoryBatch(saved, {
                 quantity: saved.stock,
                 unitCost,
+                purchaseDate: input.purchaseDate || input.dateReceived,
                 expirationDate,
+                batchNumber: input.batchNumber,
+                supplierName: input.supplierName,
+                storageLocation: input.storageLocation,
                 remarks: 'Opening balance'
             });
         }
@@ -1907,6 +2816,38 @@ app.put('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, re
         if (input.status === undefined) {
             update.status = update.stock > 0 ? 'Available' : 'Sold Out';
         }
+        const affectedProductIds = [
+            ...(Array.isArray(existing.menuProductIds) ? existing.menuProductIds : []),
+            ...(Array.isArray(update.menuProductIds) ? update.menuProductIds : []),
+            existing.menuProductId,
+            update.menuProductId
+        ];
+        if (input.batchId && (input.batchNumber !== undefined || input.purchaseDate !== undefined
+            || input.expirationDate !== undefined || input.supplierName !== undefined
+            || input.storageLocation !== undefined)) {
+            const batchUpdate = {};
+            if (input.batchNumber !== undefined) batchUpdate.batchNumber = String(input.batchNumber || '').trim().slice(0, 80);
+            if (input.supplierName !== undefined) batchUpdate.supplierName = String(input.supplierName || '').trim().slice(0, 120);
+            if (input.storageLocation !== undefined) batchUpdate.storageLocation = String(input.storageLocation || 'Main Storage').trim().slice(0, 100);
+            if (input.purchaseDate !== undefined) {
+                const received = input.purchaseDate ? new Date(input.purchaseDate) : null;
+                if (received && Number.isNaN(received.getTime())) return res.status(400).json({ error: 'Date received is invalid.' });
+                batchUpdate.purchaseDate = received;
+            }
+            if (input.expirationDate !== undefined) {
+                const expiry = input.expirationDate ? new Date(input.expirationDate) : null;
+                if (expiry && Number.isNaN(expiry.getTime())) return res.status(400).json({ error: 'Expiration date is invalid.' });
+                batchUpdate.expirationDate = expiry;
+            }
+            const batch = await InventoryBatch.findOneAndUpdate(
+                { _id: input.batchId, itemId: String(existing._id) },
+                { $set: batchUpdate },
+                { new: true, runValidators: true }
+            );
+            if (!batch) return res.status(404).json({ error: 'Inventory batch not found.' });
+        }
+        const productStockBefore = await snapshotMenuStock(affectedProductIds);
+        const inventoryStockBefore = await snapshotInventoryUsableStock([existing]);
         const updated = await InventoryItem.findOneAndUpdate(idMatchFilter(req.params.id), { $set: update }, { new: true });
         const trackedStock = await usableInventoryQuantity(existing);
         if (update.stock > trackedStock) {
@@ -1920,13 +2861,10 @@ app.put('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, re
             if (!adjustment) return res.status(400).json({ error: 'Stock adjustment exceeds available unexpired batches.' });
         }
         await refreshInventoryStock(updated);
-        const affectedProductIds = [
-            ...(Array.isArray(existing.menuProductIds) ? existing.menuProductIds : []),
-            ...(Array.isArray(updated.menuProductIds) ? updated.menuProductIds : []),
-            existing.menuProductId,
-            updated.menuProductId
-        ];
         await syncProductsFromInventory(affectedProductIds);
+        notifySnapshotThresholdCrossings(productStockBefore);
+        notifyInventoryThresholdCrossings(inventoryStockBefore)
+            .catch(err => console.error('Inventory replenishment alert failed after stock adjustment:', err.message));
         const bits = [];
         if (existing.stock !== updated.stock) bits.push('stock ' + existing.stock + ' → ' + updated.stock);
         if (Number(existing.lowStockThreshold || 0) !== Number(updated.lowStockThreshold || 0)) bits.push('threshold ' + existing.lowStockThreshold + ' → ' + updated.lowStockThreshold);
@@ -1973,31 +2911,49 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             return res.status(400).json({ error: 'Unit cost must be zero or greater.' });
         }
         const remarks = String(body.remarks || body.reason || '').trim().slice(0, 300);
+        const receivedDate = body.dateReceived || body.purchaseDate;
+        if (receivedDate && Number.isNaN(new Date(receivedDate).getTime())) {
+            return res.status(400).json({ error: 'Date received is invalid.' });
+        }
+        const itemType = ['Perishable', 'Non-Perishable'].includes(body.itemType)
+            ? body.itemType
+            : item.itemType;
+        item.itemType = itemType;
+        item.rotationRule = itemType === 'Perishable' ? 'FEFO' : 'FIFO';
+        if (body.storageLocation !== undefined) {
+            item.storageLocation = String(body.storageLocation || 'Main Storage').trim().slice(0, 100) || 'Main Storage';
+        }
+        if (body.supplierName !== undefined) {
+            item.supplierName = String(body.supplierName || '').trim().slice(0, 120);
+        }
+        await item.save();
         let batch = null;
         if (goodQuantity > 0) {
             batch = await createInventoryBatch(item, {
                 quantity: goodQuantity,
-                purchaseDate: body.purchaseDate,
+                purchaseDate: receivedDate,
                 expirationDate: body.expirationDate,
                 unitCost,
-                remarks
+                remarks,
+                batchNumber: body.batchNumber,
+                supplierName: body.supplierName,
+                storageLocation: body.storageLocation
             });
         }
         let defective = null;
         if (defectiveQuantity > 0) {
-            defective = await WasteItem.create({
-                productName: item.productName,
-                category: item.category,
-                cashier: req.user.username,
-                quantity: defectiveQuantity,
-                price: unitCost,
-                totalCost: Number((defectiveQuantity * unitCost).toFixed(2)),
-                reason: 'Defective / Damaged on Delivery',
-                note: remarks,
+            defective = await InventoryBatch.create({
+                itemId: String(item._id),
                 classification: 'Defective / Damaged on Delivery',
-                stageDetected: 'Upon Delivery',
-                supplierReturn: true,
-                date: new Date()
+                batchNumber: String(body.batchNumber || '').trim().slice(0, 80),
+                supplierName: String(body.supplierName || item.supplierName || '').trim().slice(0, 120),
+                storageLocation: String(body.storageLocation || item.storageLocation || 'Main Storage').trim().slice(0, 100),
+                purchaseDate: receivedDate ? new Date(receivedDate) : new Date(),
+                expirationDate: body.expirationDate ? new Date(body.expirationDate) : null,
+                initialQuantity: defectiveQuantity,
+                remainingQuantity: defectiveQuantity,
+                unitCost,
+                remarks
             });
         }
         const updated = await refreshInventoryStock(item);
@@ -2009,7 +2965,31 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             ...(Array.isArray(updated.menuProductIds) ? updated.menuProductIds : []),
             updated.menuProductId
         ]);
-        res.json({ ...updated.toObject(), batch, defective, received });
+        res.json({ ...updated.toObject(), batch, defectiveBatch: defective, defective, received });
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.post('/api/inventory/:id/transfer-to-kitchen', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid inventory id.' });
+        const quantity = Number(req.body?.quantity);
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
+            return res.status(400).json({ error: 'Transfer quantity must be a whole number from 1 to 999.' });
+        }
+        const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
+        if (!item) return res.status(404).json({ error: 'Inventory item not found.' });
+        const consumed = await consumeInventoryBatches(item, quantity);
+        if (!consumed) return res.status(409).json({ error: 'Transfer quantity exceeds available main inventory stock.' });
+        const updated = await InventoryItem.findOneAndUpdate(
+            idMatchFilter(item._id),
+            { $inc: { kitchenStock: quantity } },
+            { new: true }
+        );
+        await refreshInventoryStock(updated);
+        await syncProductsFromInventory(updated.menuProductIds.concat(updated.menuProductId || []));
+        writeLog('inventory.kitchen-transfer', req.user.username, String(updated._id),
+            `Transferred ${quantity} ${updated.unit} of "${updated.productName}" to Kitchen Stock`);
+        res.json(updated);
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -2028,8 +3008,8 @@ app.post('/api/inventory/:id/loss', authRequired(['Admin', 'Manager']), async (r
             'Defective / Damaged on Delivery',
             'Spillage / Preparation Waste'
         ];
-        if (!Number.isFinite(quantity) || quantity <= 0) {
-            return res.status(400).json({ error: 'Quantity affected must be above zero.' });
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
+            return res.status(400).json({ error: 'Quantity affected must be a whole number from 1 to 999.' });
         }
         if (!allowedClassifications.includes(classification)) {
             return res.status(400).json({ error: 'Select a valid stock condition.' });
@@ -2049,9 +3029,16 @@ app.post('/api/inventory/:id/loss', authRequired(['Admin', 'Manager']), async (r
         if (classification === 'Expired' && selectedBatch && (!selectedBatch.expirationDate || isBatchUsable(selectedBatch))) {
             return res.status(400).json({ error: 'Select a batch that is past its expiration date.' });
         }
+        const linkedProductIds = [
+            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []),
+            item.menuProductId
+        ];
+        const productStockBefore = await snapshotMenuStock(linkedProductIds);
+        const inventoryStockBefore = await snapshotInventoryUsableStock([item]);
         const consumed = await consumeInventoryBatches(item, quantity, {
             batchId: body.batchId,
-            expiredOnly: classification === 'Expired' && !body.batchId
+            expiredOnly: classification === 'Expired' && !body.batchId,
+            markUsed: true
         });
         if (!consumed) return res.status(409).json({ error: 'Quantity exceeds the selected batch stock.' });
         const unitCost = Number((consumed.lossValue / quantity).toFixed(2));
@@ -2067,48 +3054,109 @@ app.post('/api/inventory/:id/loss', authRequired(['Admin', 'Manager']), async (r
             classification,
             stageDetected,
             batchId: String(body.batchId || (consumed.batches[0] && consumed.batches[0]._id) || ''),
-            supplierReturn: classification === 'Defective / Damaged on Delivery',
+            supplierReturn: false,
             date: new Date()
         });
         writeLog('inventory.loss', req.user.username, String(record._id),
             `Adjusted "${item.productName}" -${quantity} (${classification}, ${stageDetected}; loss ₱${consumed.lossValue.toFixed(2)})`);
-        await syncProductsFromInventory([
-            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []), item.menuProductId
-        ]);
+        await syncProductsFromInventory(linkedProductIds);
+        notifySnapshotThresholdCrossings(productStockBefore);
+        notifyInventoryThresholdCrossings(inventoryStockBefore)
+            .catch(err => console.error('Inventory replenishment alert failed after wastage:', err.message));
         res.status(201).json({ record, item: await InventoryItem.findOne(idMatchFilter(req.params.id)) });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
 // ---------------------- FOOD WASTE ENDPOINTS (CRUD) ----------------------
 app.get('/api/waste', authRequired(['Admin', 'Manager']), async (req, res) => {
-    try { res.json(await WasteItem.find({}).sort({ _id: -1 })); } catch (err) { res.status(500).json({ error: err.message }); }
+    try {
+        const items = await WasteItem.find({ supplierReturn: { $ne: true } }).sort({ _id: -1 });
+        res.json(Array.isArray(items) ? items : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/waste', authRequired(), async (req, res) => {
     try {
-        const payload = normalizeWastePayload(req.body);
+        const input = req.body || {};
+        const payload = normalizeWastePayload(input);
+        if (!payload.productName || !Number.isInteger(payload.quantity) || payload.quantity < 1 || payload.quantity > 999) {
+            return res.status(400).json({ error: 'Product name and a whole-number quantity from 1 to 999 are required.' });
+        }
         const override = await verifyManagerOverride(req);
         if (override.error) return res.status(override.status).json({ error: override.error });
-        if (!payload.productName || !Number.isFinite(payload.quantity) || payload.quantity <= 0) {
-            return res.status(400).json({ error: 'Product name and a quantity above zero are required.' });
+        const inventoryItemId = String(input.inventoryItemId || '').trim();
+        const menuProductId = String(input.menuProductId || '').trim();
+        let inventoryItem = null;
+        let product = null;
+        let recipeSupplies = [];
+        let costUnitPrice = 0;
+        let sourceBatch = null;
+        if (inventoryItemId) {
+            if (!isValidObjectId(inventoryItemId)) return res.status(400).json({ error: 'Invalid inventory item.' });
+            inventoryItem = await InventoryItem.findOne(idMatchFilter(inventoryItemId));
+            if (!inventoryItem) return res.status(404).json({ error: 'Inventory supply not found.' });
+            if (input.batchId) {
+                sourceBatch = await InventoryBatch.findOne({ _id: input.batchId, itemId: String(inventoryItem._id) });
+                if (!sourceBatch) return res.status(404).json({ error: 'Inventory batch not found.' });
+            }
+            costUnitPrice = Number(sourceBatch?.unitCost ?? inventoryItem.price) || 0;
+            payload.productName = inventoryItem.productName;
+            payload.category = inventoryItem.category;
+        } else {
+            product = menuProductId && isValidObjectId(menuProductId)
+                ? await Product.findOne(idMatchFilter(menuProductId))
+                : await Product.findOne({ name: payload.productName });
+            if (!product) return res.status(404).json({ error: 'Select a current inventory supply or menu product.' });
+            payload.productName = product.name;
+            payload.category = product.category;
+            recipeSupplies = await InventoryItem.find({
+                $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
+            });
+            costUnitPrice = recipeSupplies.length
+                ? recipeSupplies.reduce((sum, supply) =>
+                    sum + (Number(supply.price) || 0) * (Number(supply.unitsPerSale) || 0), 0)
+                : Number(product.price) || 0;
         }
-        // The cashier is whoever is authenticated — never a client default.
-        if (req.user.role === 'Cashier' || !payload.cashier) payload.cashier = req.user.username;
-        // Wasted food leaves the inventory — deduct stock when the item is on the menu.
-        await Product.updateOne(
-            { name: payload.productName },
-            { $inc: { stock: -payload.quantity } }
-        );
-        // Ingredient tracking — the waste consumes the linked supplies too.
-        const shifted = await shiftLinkedSupplies(payload.productName, payload.quantity, -1);
-        await syncProductsFromInventory(shifted.flatMap(supply =>
-            Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
-        ));
-        // Auto-flag sold-out items, mirroring the order flow.
-        await Product.updateMany(
-            { name: payload.productName, stock: { $lte: 0 } },
-            { status: "Out of Stock" }
-        );
+
+        payload.price = Number(costUnitPrice.toFixed(2));
+        payload.totalCost = Number((payload.quantity * payload.price).toFixed(2));
+        payload.inventoryItemId = inventoryItem ? String(inventoryItem._id) : '';
+        payload.batchId = sourceBatch ? String(sourceBatch._id) : String(input.batchId || '');
+        payload.supplierReturn = false;
+        payload.cashier = req.user.username;
+
+        if (inventoryItem) {
+            const inventoryStockBefore = await snapshotInventoryUsableStock([inventoryItem]);
+            const consumed = await consumeInventoryBatches(inventoryItem, payload.quantity, {
+                batchId: sourceBatch ? String(sourceBatch._id) : undefined,
+                markUsed: true
+            });
+            if (!consumed) return res.status(409).json({ error: 'Waste quantity exceeds available supply in the selected batch.' });
+            payload.price = Number((consumed.lossValue / payload.quantity).toFixed(2));
+            payload.totalCost = Number(consumed.lossValue.toFixed(2));
+            payload.batchId = String((consumed.batches[0] && consumed.batches[0]._id) || payload.batchId);
+            await syncProductsFromInventory([
+                ...(Array.isArray(inventoryItem.menuProductIds) ? inventoryItem.menuProductIds : []),
+                inventoryItem.menuProductId
+            ]);
+            notifyInventoryThresholdCrossings(inventoryStockBefore)
+                .catch(err => console.error('Inventory replenishment alert failed after waste submission:', err.message));
+        } else if (product) {
+            const productStockBefore = await snapshotMenuStock([product._id]);
+            const inventoryStockBefore = await snapshotInventoryUsableStock(recipeSupplies);
+            await Product.updateOne(idMatchFilter(product._id), { $inc: { stock: -payload.quantity } });
+            const shifted = await shiftLinkedSuppliesByProductId(product._id, payload.quantity, -1);
+            await syncProductsFromInventory(shifted.flatMap(supply =>
+                Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
+            ));
+            notifySnapshotThresholdCrossings(productStockBefore);
+            notifyInventoryThresholdCrossings(inventoryStockBefore)
+                .catch(err => console.error('Inventory replenishment alert failed after menu waste:', err.message));
+            await Product.updateMany(
+                { _id: product._id, stock: { $lte: 0 } },
+                { status: "Out of Stock" }
+            );
+        }
         const newWaste = new WasteItem(payload);
         const savedWaste = await newWaste.save();
         writeLog('waste.create', req.user.username, String(savedWaste._id),
@@ -2130,6 +3178,181 @@ app.delete('/api/waste/:id', authRequired(['Admin']), async (req, res) => {
         if (!deleted) return res.status(404).json({ error: 'Waste entry not found' });
         res.json({ message: 'Waste entry removed' });
     } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---------------------- INVENTORY AND CUSTOMER RETURNS ----------------------
+app.get('/api/returns', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const records = await ReturnRecord.find({}).sort({ date: -1 }).limit(500).lean();
+        res.set('Cache-Control', 'no-store');
+        res.json(Array.isArray(records) ? records : []);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/returns/supplier', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const inventoryBatchId = String(req.body?.inventoryBatchId || '');
+        const quantity = Number(req.body?.quantity);
+        const creditAmount = Number(req.body?.creditAmount || 0);
+        const status = String(req.body?.status || 'Pending');
+        if (!isValidObjectId(inventoryBatchId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 999
+            || !Number.isFinite(creditAmount) || creditAmount < 0) {
+            return res.status(400).json({ error: 'Select an eligible batch, a whole-number quantity from 1 to 999, and non-negative credit.' });
+        }
+        if (!['Pending', 'Returned', 'Credited', 'Rejected'].includes(status)
+            || (status === 'Credited' && creditAmount <= 0)) {
+            return res.status(400).json({ error: 'Choose a valid supplier return status and enter credit above zero when credited.' });
+        }
+        const batch = await InventoryBatch.findById(inventoryBatchId);
+        if (!batch || Number(batch.remainingQuantity) <= 0) {
+            return res.status(404).json({ error: 'Inventory batch is no longer available for return.' });
+        }
+        const expired = batch.expirationDate && !isBatchUsable(batch);
+        if (batch.classification !== 'Defective / Damaged on Delivery' && !expired) {
+            return res.status(409).json({ error: 'Only defective or expired batches can be returned to a supplier.' });
+        }
+        const item = await InventoryItem.findOne(idMatchFilter(batch.itemId));
+        if (!item) return res.status(404).json({ error: 'Inventory supply for this batch was not found.' });
+        if (quantity > Number(batch.remainingQuantity) + 0.000001) {
+            return res.status(409).json({ error: `Only ${Math.max(0, Number(batch.remainingQuantity))} of this batch remains available to return.` });
+        }
+        const supplierName = String(req.body?.supplierName || batch.supplierName || item.supplierName || '').trim().slice(0, 120);
+        if (!supplierName) return res.status(400).json({ error: 'A supplier name is required.' });
+        const deducted = await InventoryBatch.findOneAndUpdate(
+            { _id: batch._id, remainingQuantity: { $gte: quantity } },
+            { $inc: { remainingQuantity: -quantity } },
+            { new: true, runValidators: true }
+        );
+        if (!deducted) return res.status(409).json({ error: 'The available batch quantity changed. Refresh and try again.' });
+        await refreshInventoryStock(item);
+        const linkedProductIds = [
+            ...(Array.isArray(item.menuProductIds) ? item.menuProductIds : []),
+            item.menuProductId
+        ];
+        await syncProductsFromInventory(linkedProductIds);
+        let record;
+        try {
+            record = await ReturnRecord.create({
+                type: 'Supplier',
+                status,
+                supplierName,
+                inventoryBatchId: String(batch._id),
+                inventoryItemId: String(item._id),
+                batchNumber: batch.batchNumber || '',
+                productName: item.productName,
+                category: item.category,
+                quantity,
+                reason: String(req.body?.reason || '').trim().slice(0, 300),
+                creditAmount, createdBy: req.user.username
+            });
+        } catch (err) {
+            await InventoryBatch.updateOne({ _id: batch._id }, { $inc: { remainingQuantity: quantity } });
+            await refreshInventoryStock(item);
+            await syncProductsFromInventory(linkedProductIds);
+            throw err;
+        }
+        writeLog('return.supplier.create', req.user.username, String(record._id),
+            `Logged supplier return of ${quantity} "${item.productName}" from batch ${batch.batchNumber || batch._id} to ${supplierName}`);
+        res.status(201).json(record);
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.post('/api/returns/customer', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const orderId = String(req.body?.orderId || '');
+        const orderItemIndex = Number(req.body?.orderItemIndex);
+        const quantity = Number(req.body?.quantity);
+        const disposition = String(req.body?.disposition || '');
+        const reason = String(req.body?.reason || '').trim().slice(0, 300);
+        if (!isValidObjectId(orderId) || !Number.isInteger(orderItemIndex) || orderItemIndex < 0
+            || !Number.isFinite(quantity) || quantity <= 0 || !['Restock', 'Wastage'].includes(disposition)) {
+            return res.status(400).json({ error: 'Select a completed order item, valid quantity, and Restock or Wastage disposition.' });
+        }
+        const order = await Order.findOne(idMatchFilter(orderId));
+        if (!order) return res.status(404).json({ error: 'Order not found.' });
+        if (order.status !== 'Completed') return res.status(409).json({ error: 'Items can only be returned from completed orders.' });
+        const orderItem = order.items[orderItemIndex];
+        if (!orderItem) return res.status(404).json({ error: 'Order item not found.' });
+        const previousReturns = await ReturnRecord.aggregate([
+            { $match: { type: 'Customer', orderId, orderItemIndex, status: { $in: ['Restocked', 'Wasted'] } } },
+            { $group: { _id: null, quantity: { $sum: '$quantity' } } }
+        ]);
+        const remaining = Number(orderItem.quantity) - Number(previousReturns[0]?.quantity || 0);
+        if (quantity > remaining + 0.000001) {
+            return res.status(409).json({ error: `Only ${Math.max(0, remaining)} of this order item remains available to return.` });
+        }
+        const product = orderItem.productId
+            ? await Product.findOne(idMatchFilter(orderItem.productId))
+            : await Product.findOne({ name: orderItem.name, category: orderItem.category });
+        if (!product) return res.status(409).json({ error: 'The menu item no longer exists, so its return cannot be processed safely.' });
+        const supplies = await InventoryItem.find({
+            $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
+        });
+        const unitCost = supplies.length
+            ? supplies.reduce((sum, supply) => sum + (Number(supply.price) || 0) * (Number(supply.unitsPerSale) || 0), 0)
+            : Number(product.price) || 0;
+        let waste = null;
+        if (disposition === 'Restock') {
+            if (supplies.length) {
+                await shiftLinkedSuppliesByProductId(product._id, quantity, 1);
+                await syncProductsFromInventory(supplies.flatMap(supply =>
+                    Array.isArray(supply.menuProductIds) ? supply.menuProductIds : [supply.menuProductId]
+                ));
+            } else {
+                await Product.updateOne(idMatchFilter(product._id), {
+                    $inc: { stock: quantity }, $set: { status: 'Available' }
+                });
+            }
+        } else {
+            waste = await WasteItem.create({
+                productName: orderItem.name,
+                category: orderItem.category || product.category,
+                cashier: req.user.username,
+                quantity,
+                price: unitCost,
+                totalCost: Number((quantity * unitCost).toFixed(2)),
+                reason: reason || 'Customer return — opened item',
+                note: `Customer return from order ${order.receiptId}`,
+                classification: 'Spillage / Preparation Waste',
+                stageDetected: 'During Preparation'
+            });
+        }
+        const record = await ReturnRecord.create({
+            type: 'Customer',
+            status: disposition === 'Restock' ? 'Restocked' : 'Wasted',
+            orderId, orderItemIndex, receiptId: order.receiptId,
+            menuProductId: String(product._id), productName: orderItem.name,
+            category: orderItem.category || product.category,
+            quantity, disposition, reason, createdBy: req.user.username
+        });
+        writeLog('return.customer.create', req.user.username, String(record._id),
+            `Recorded customer return of ${quantity} "${orderItem.name}" from order ${order.receiptId} as ${disposition}`);
+        res.status(201).json({ record, waste });
+    } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.put('/api/returns/:id/status', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid return record id.' });
+        const record = await ReturnRecord.findById(req.params.id);
+        if (!record) return res.status(404).json({ error: 'Return record not found.' });
+        if (record.type !== 'Supplier') return res.status(400).json({ error: 'Customer return disposition cannot be changed.' });
+        const status = String(req.body?.status || '');
+        const creditAmount = req.body?.creditAmount === undefined ? Number(record.creditAmount) || 0 : Number(req.body.creditAmount);
+        if (!['Pending', 'Returned', 'Credited', 'Rejected'].includes(status)
+            || !Number.isFinite(creditAmount) || creditAmount < 0
+            || (status === 'Credited' && creditAmount <= 0)) {
+            return res.status(400).json({ error: 'Select a valid supplier return status and credit amount.' });
+        }
+        record.status = status;
+        record.creditAmount = creditAmount;
+        record.updatedBy = req.user.username;
+        record.updatedAt = new Date();
+        await record.save();
+        writeLog('return.supplier.update', req.user.username, String(record._id),
+            `Updated supplier return status to ${status}`);
+        res.json(record);
+    } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
 // ---------------------- AUDIT LOG ENDPOINT ----------------------
@@ -2190,7 +3413,7 @@ async function getInsights() {
         Order.find({ date: { $gte: since } }).lean(),
         Product.find().lean(),
         InventoryItem.find().lean(),
-        WasteItem.find({ date: { $gte: since } }).lean()
+        WasteItem.find({ date: { $gte: since }, supplierReturn: { $ne: true } }).lean()
     ]);
     const data = computeInsights({ orders, products, inventory, waste });
     insightsCache = { data, at: Date.now() };
@@ -2356,6 +3579,140 @@ app.put('/api/settings/sales-target', authRequired(['Admin']), async (req, res) 
         settings.dailySalesTarget = target;
         await settings.save();
         res.json({ dailySalesTarget: settings.dailySalesTarget });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+function isValidDateStamp(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function manilaDateStamp(date) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Manila',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+}
+
+function manilaDayStart(dateStamp) {
+    return new Date(`${dateStamp}T00:00:00.000+08:00`);
+}
+
+app.get('/api/sales-targets', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const targetDate = String(req.query.date || '');
+        if (!isValidDateStamp(targetDate)) return res.status(400).json({ error: 'Date must use YYYY-MM-DD format.' });
+        const target = await SalesTarget.findOne({ targetDate }).lean();
+        res.json(target || { targetDate, targetAmount: null });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.put('/api/sales-targets', authRequired(['Admin']), async (req, res) => {
+    try {
+        const targetDate = String(req.body && req.body.targetDate || '');
+        const targetAmount = Number(req.body && req.body.targetAmount);
+        if (!isValidDateStamp(targetDate)) return res.status(400).json({ error: 'Target date must use YYYY-MM-DD format.' });
+        if (!Number.isFinite(targetAmount) || targetAmount <= 0 || targetAmount > 1000000000) {
+            return res.status(400).json({ error: 'Target amount must be greater than zero and at most 1,000,000,000.' });
+        }
+        const target = await SalesTarget.findOneAndUpdate(
+            { targetDate },
+            { $set: { targetAmount, setBy: req.user.username, updatedAt: new Date() } },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+        writeLog('sales-target.update', req.user.username, targetDate, `Set sales target for ${targetDate} to ₱${targetAmount.toFixed(2)}`);
+        res.json(target);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/sales-report', authRequired(['Admin', 'Manager']), async (req, res) => {
+    try {
+        const today = manilaDateStamp(new Date());
+        const from = String(req.query.from || `${today.slice(0, 8)}01`);
+        const to = String(req.query.to || today);
+        if (!isValidDateStamp(from) || !isValidDateStamp(to) || from > to) {
+            return res.status(400).json({ error: 'Report dates must be valid YYYY-MM-DD dates with start on or before end.' });
+        }
+        const fromDate = manilaDayStart(from);
+        const throughDate = new Date(manilaDayStart(to).getTime() + 86400000);
+        if (throughDate.getTime() - fromDate.getTime() > 366 * 86400000) {
+            return res.status(400).json({ error: 'Sales reports are limited to 366 days at a time.' });
+        }
+        const [orders, waste, targets] = await Promise.all([
+            Order.find({ date: { $gte: fromDate, $lt: throughDate } }).select('date total status').lean(),
+            WasteItem.find({ date: { $gte: fromDate, $lt: throughDate }, supplierReturn: { $ne: true } }).select('date totalCost').lean(),
+            SalesTarget.find({ targetDate: { $gte: from, $lte: to } }).select('targetDate targetAmount').lean()
+        ]);
+        const targetByDate = new Map(targets.map(target => [target.targetDate, Number(target.targetAmount) || 0]));
+        const orderTotalsByDate = new Map();
+        for (const order of orders) {
+            const date = manilaDateStamp(order.date);
+            const totals = orderTotalsByDate.get(date) || { grossSales: 0, voidsAndRefunds: 0 };
+            const amount = Number(order.total) || 0;
+            totals.grossSales += amount;
+            if (order.status === 'Voided' || order.status === 'Refunded') totals.voidsAndRefunds += amount;
+            orderTotalsByDate.set(date, totals);
+        }
+        const wasteByDate = new Map();
+        for (const entry of waste) {
+            const date = manilaDateStamp(entry.date);
+            wasteByDate.set(date, (wasteByDate.get(date) || 0) + (Number(entry.totalCost) || 0));
+        }
+        const rows = [];
+        for (let cursor = fromDate; cursor < throughDate; cursor = new Date(cursor.getTime() + 86400000)) {
+            const date = manilaDateStamp(cursor);
+            const dailyOrders = orderTotalsByDate.get(date) || { grossSales: 0, voidsAndRefunds: 0 };
+            const grossSales = dailyOrders.grossSales;
+            const voidsAndRefunds = dailyOrders.voidsAndRefunds;
+            const wastedFoodCost = wasteByDate.get(date) || 0;
+            const targetSales = targetByDate.get(date) || 0;
+            const netSales = grossSales - voidsAndRefunds;
+            rows.push({
+                date,
+                targetSales,
+                grossSales: Number(grossSales.toFixed(2)),
+                voidsAndRefunds: Number(voidsAndRefunds.toFixed(2)),
+                netSales: Number(netSales.toFixed(2)),
+                wastedFoodCost: Number(wastedFoodCost.toFixed(2)),
+                variance: Number((netSales - targetSales).toFixed(2)),
+                achievementPercent: targetSales > 0 ? Number((netSales / targetSales * 100).toFixed(2)) : null
+            });
+        }
+        res.set('Cache-Control', 'no-store');
+        res.json(rows);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/api/settings/tax-discounts', authRequired(), async (req, res) => {
+    try {
+        const settings = await TaxDiscountSettings.findById('tax-discount-policy').lean()
+            || { _id: 'tax-discount-policy', vatRate: 12, pricesVatInclusive: true, maxEligibleItemsPerId: 1 };
+        res.json(settings);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.put('/api/settings/tax-discounts', authRequired(['Admin']), async (req, res) => {
+    try {
+        const input = req.body || {};
+        const vatRate = Number(input.vatRate);
+        const maxEligibleItemsPerId = Number(input.maxEligibleItemsPerId);
+        if (!Number.isFinite(vatRate) || vatRate < 0 || vatRate > 100
+            || typeof input.pricesVatInclusive !== 'boolean'
+            || !Number.isInteger(maxEligibleItemsPerId) || maxEligibleItemsPerId < 1 || maxEligibleItemsPerId > 1000) {
+            return res.status(400).json({ error: 'VAT rate, VAT-inclusive setting, or max eligible items per ID is invalid.' });
+        }
+        const settings = await TaxDiscountSettings.findByIdAndUpdate(
+            'tax-discount-policy',
+            { $set: { vatRate, pricesVatInclusive: input.pricesVatInclusive, maxEligibleItemsPerId } },
+            { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+        writeLog('tax-discount-policy.update', req.user.username, 'tax-discount-policy', 'Updated VAT and discount policy settings');
+        res.json(settings);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

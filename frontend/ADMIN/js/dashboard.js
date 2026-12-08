@@ -6,6 +6,8 @@
 let activeSalesRange = "all";
 let activeRadarCategory = "";
 let builtPillCategories = null;
+let salesMenuCategories = [];
+let salesMenuCategoriesLoaded = false;
 let calendarViewDate = new Date();
 let latestUsers = [];
 let latestLogins = [];
@@ -15,6 +17,169 @@ const ADMIN_PAGE_SIZE = 10;
 const activeSalesFilters = { day: [], week: [], month: [] };
 let salesFilterOptionsBuilt = false;
 let salesFilterMode = "all";
+let realtimeReplenishmentNotifications = [];
+
+function localDashboardDateStamp(date) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function isCompletedOrder(order) {
+    return String(order.status || "Completed") === "Completed";
+}
+
+function completedSalesForRange(orders, start, endExclusive) {
+    return (orders || []).reduce((sum, order) => {
+        const date = new Date(order.date);
+        return isCompletedOrder(order) && date >= start && date < endExclusive
+            ? sum + Number(order.total || 0)
+            : sum;
+    }, 0);
+}
+
+async function updateDailyPerformance(orders = latestOrders) {
+    const performanceEl = document.getElementById("performanceValue");
+    const subtitleEl = document.getElementById("performanceSubtitle");
+    const todaySalesCountEl = document.getElementById("todaySalesCount");
+    const netSalesEl = document.getElementById("todayNetSalesValue");
+    const wasteCostEl = document.getElementById("todayWasteCost");
+    const wasteCountEl = document.getElementById("todayWasteCount");
+    const progressFillEl = document.getElementById("performanceProgressFill");
+    const progressLabelEl = document.getElementById("performanceProgressLabel");
+    if (!performanceEl || !subtitleEl) return;
+
+    const today = new Date();
+    const todayStamp = localDashboardDateStamp(today);
+    const todayOrders = (orders || []).filter(order =>
+        localDashboardDateStamp(new Date(order.date)) === todayStamp && isCompletedOrder(order)
+    );
+    const netSales = todayOrders.reduce((sum, order) => sum + Number(order.total || 0), 0);
+    const todayWaste = (latestWaste || []).filter(entry =>
+        localDashboardDateStamp(new Date(entry.date)) === todayStamp
+    );
+    const wastage = todayWaste.reduce((sum, entry) => sum + Number(entry.totalCost || 0), 0);
+    if (todaySalesCountEl) todaySalesCountEl.textContent = `${todayOrders.length} Orders`;
+
+    const money = value => `₱${Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    if (netSalesEl) netSalesEl.textContent = money(netSales);
+    if (wasteCostEl) wasteCostEl.textContent = money(wastage);
+    if (wasteCountEl) wasteCountEl.textContent = `${todayWaste.length} items`;
+    let targetAmount = null;
+    let targetLoadError = "";
+    try {
+        const response = await apiFetch(`/api/sales-targets?date=${encodeURIComponent(todayStamp)}`);
+        if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || "Failed to load today's sales target.");
+        }
+        const target = await response.json();
+        targetAmount = target.targetAmount == null ? null : Number(target.targetAmount);
+    } catch (err) {
+        targetLoadError = err.message;
+        console.error("Today's target could not be loaded:", err);
+    }
+
+    const percent = targetAmount > 0 ? netSales / targetAmount * 100 : null;
+    let status = "No Sales Yet";
+    let statusClass = "performance-none";
+    if (todayOrders.length) {
+        if (targetLoadError) {
+            status = "Target Unavailable";
+        } else if (targetAmount == null || targetAmount <= 0) {
+            status = "No Target Set";
+            statusClass = "performance-no-target";
+        } else if (percent < 75) {
+            status = "Needs Attention";
+            statusClass = "performance-needs-attention";
+        } else if (percent < 100) {
+            status = "Good";
+            statusClass = "performance-on-track";
+        } else {
+            status = "Better";
+            statusClass = "performance-exceeding";
+        }
+    }
+    performanceEl.textContent = status;
+    performanceEl.className = `main-val performance-badge ${statusClass}`;
+    const progress = percent == null ? 0 : Math.min(100, Math.max(0, percent));
+    if (progressFillEl) progressFillEl.style.width = `${progress}%`;
+    if (progressLabelEl) {
+        progressLabelEl.textContent = targetLoadError
+            ? "Unavailable"
+            : targetAmount > 0 ? `${Number(percent.toFixed(1))}%` : "No target";
+    }
+
+    if (targetLoadError) {
+        subtitleEl.textContent = `Today's net sales ${money(netSales)} • Target unavailable • ${money(wastage)} wastage today`;
+    } else if (targetAmount == null || targetAmount <= 0) {
+        subtitleEl.textContent = `${money(netSales)} net sales • No target set • ${money(wastage)} wastage today`;
+    } else {
+        const percentText = `${Number(percent.toFixed(1))}%`;
+        subtitleEl.textContent = `${money(netSales)} / ${money(targetAmount)} target (${percentText}) • ${money(wastage)} wastage today`;
+    }
+}
+
+function renderMonthlyComparison(orders = latestOrders) {
+    const now = new Date();
+    const currentStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const nextStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const previousStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const current = completedSalesForRange(orders, currentStart, nextStart);
+    const previous = completedSalesForRange(orders, previousStart, currentStart);
+    const money = value => `₱${Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const currentEl = document.getElementById("thisMonthSales");
+    const previousEl = document.getElementById("lastMonthSales");
+    const deltaEl = document.getElementById("monthlyComparisonDelta");
+    const progressEl = document.getElementById("monthlyComparisonProgress");
+    if (currentEl) currentEl.textContent = money(current);
+    if (previousEl) previousEl.textContent = money(previous);
+    if (progressEl) {
+        const total = current + previous;
+        progressEl.style.width = `${total > 0 ? Math.min(100, Math.max(0, current / total * 100)) : 0}%`;
+    }
+    if (deltaEl) {
+        if (previous > 0) {
+            const change = ((current - previous) / previous) * 100;
+            deltaEl.textContent = `${change >= 0 ? "Up" : "Down"} ${Math.abs(change).toFixed(1)}% vs. last month`;
+        } else {
+            deltaEl.textContent = current > 0 ? "Sales this month; no last-month baseline" : "No comparison yet";
+        }
+    }
+}
+
+function renderDashboardLatestTransactions(orders = latestOrders) {
+    const body = document.getElementById("latestTransactionsBody");
+    if (!body) return;
+    const recent = [...(orders || [])]
+        .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime())
+        .slice(0, 4);
+    body.innerHTML = recent.length ? recent.map(order => {
+        const itemSummary = (order.items || []).slice(0, 2)
+            .map(item => `${item.name} ×${Number(item.quantity || 0)}`)
+            .join(", ");
+        const extraItems = Math.max(0, (order.items || []).length - 2);
+        return `<tr>
+            <td>${escapeHtml(order.receiptId || "—")}</td>
+            <td>${escapeHtml(order.customer || "Walk-in")}</td>
+            <td>${escapeHtml(itemSummary || "No item details")}${extraItems ? ` +${extraItems} more` : ""}</td>
+            <td>₱${Number(order.total || 0).toFixed(2)}</td>
+            <td>${escapeHtml(order.paymentMethod || "—")}</td>
+            <td>${escapeHtml(order.status || "—")}</td>
+        </tr>`;
+    }).join("") : `<tr><td colspan="6" class="tx-empty">No transactions yet.</td></tr>`;
+}
+
+let dashboardLinksBound = false;
+function setupDashboardCardLinks() {
+    if (dashboardLinksBound) return;
+    dashboardLinksBound = true;
+    document.getElementById("configureTargetLink")?.addEventListener("click", () => {
+        document.querySelector('.nav-btn[data-target="sales-view"]')?.click();
+        document.querySelector('#sales-view .admin-subtab[data-subtab="daily"]')?.click();
+    });
+    document.getElementById("viewFullAnalyticsLink")?.addEventListener("click", () => {
+        document.querySelector('.nav-btn[data-target="sales-view"]')?.click();
+    });
+}
 
 function getNotificationProductStock(product) {
     const supplies = (allInventory || []).filter(item => {
@@ -28,7 +193,10 @@ function getNotificationProductStock(product) {
         : Math.max(0, Number(product.stock) || 0);
     const linkedStock = supplies.length
         ? Math.min(...supplies.map(item =>
-            Math.floor(Math.max(0, Number(item.stock) || 0) / Math.max(0.001, Number(item.unitsPerSale) || 1))
+            Math.floor(Math.max(0,
+                (item.fallbackToInventory === false ? 0 : Number(item.stock) || 0)
+                + (Number(item.kitchenStock) || 0)
+            ) / Math.max(0.001, Number(item.unitsPerSale) || 1))
         ))
         : null;
 
@@ -49,8 +217,12 @@ function getMenuProductNotificationStock(product) {
 
 function getLowStockInventoryItems() {
     return (allInventory || []).filter(item =>
-        Number(item.stock ?? 0) <= Number(item.lowStockThreshold ?? item.minStock ?? 10)
-    ).sort((a, b) => Number(a.stock ?? 0) - Number(b.stock ?? 0));
+        Number(item.stock ?? 0) + Number(item.kitchenStock ?? 0)
+            <= Number(item.reorderThreshold ?? item.lowStockThreshold ?? item.minStock ?? 10)
+    ).sort((a, b) =>
+        Number(a.stock ?? 0) + Number(a.kitchenStock ?? 0)
+        - Number(b.stock ?? 0) - Number(b.kitchenStock ?? 0)
+    );
 }
 
 function getLowStockNotificationProducts() {
@@ -131,44 +303,30 @@ async function loadLiveDashboardData(force) {
         renderTransactionTable(orders);
         setupSalesFilterOptions(orders);
 
-        const revenueAccumulator = orders.reduce(
-            (sum, order) => (order.status === "Voided" || order.status === "Refunded" ? sum : sum + Number(order.total || 0)),
-            0
-        );
-        totalRevenueEl.innerText = `₱${revenueAccumulator.toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
-
-        const today = new Date();
-        const todayOrders = orders.filter(order => {
-            const orderDate = new Date(order.date);
-            return orderDate.getFullYear() === today.getFullYear() &&
-                orderDate.getMonth() === today.getMonth() &&
-                orderDate.getDate() === today.getDate() &&
-                order.status !== "Voided" && order.status !== "Refunded";
-        });
-        todaySalesCountEl.innerText = `${todayOrders.length} Orders`;
-
-        const performanceEl = document.getElementById("performanceValue");
-        if (performanceEl) {
-            const revenue = revenueAccumulator;
-            const wasteCost = (latestWaste || []).reduce((sum, w) => sum + Number(w.totalCost || 0), 0);
-            let performance = "No Data";
-            if (revenue > 0) {
-                const wasteRatio = wasteCost / revenue;
-                if (wasteRatio === 0) performance = "Excellent";
-                else if (wasteRatio < 0.05) performance = "Good";
-                else if (wasteRatio < 0.15) performance = "Fair";
-                else performance = "Poor";
-            }
-            performanceEl.innerText = performance;
+        const metricsResponse = await apiFetch("/api/dashboard/metrics");
+        if (!metricsResponse.ok) {
+            const result = await metricsResponse.json().catch(() => null);
+            throw new Error(result?.error || "Could not load all-time dashboard metrics.");
         }
+        const metrics = await metricsResponse.json();
+        totalRevenueEl.innerText = `₱${Number(metrics.totalRevenue || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const orderCountEl = document.getElementById("allTimeOrderCount");
+        const averageEl = document.getElementById("averageOrderValue");
+        if (orderCountEl) orderCountEl.textContent = Number(metrics.completedOrders || 0).toLocaleString("en-US");
+        if (averageEl) averageEl.textContent = `₱${Number(metrics.averageOrderValue || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+        await updateDailyPerformance(orders);
+        renderMonthlyComparison(orders);
+        renderDashboardLatestTransactions(orders);
+        setupDashboardCardLinks();
 
         await loadActivityFeed();
         renderUpdates();
         renderNotifications();
         renderDailySnapshot();
 
+        await setupCategoryPills();
         renderSalesCharts(orders, allProducts);
-        setupCategoryPills();
         renderUsageChart(orders);
         renderCalendar();
         loadInsights();
@@ -203,6 +361,7 @@ async function refreshNotificationSources() {
         latestWaste = Array.isArray(waste) ? waste : [];
         dashboardOrdersCache = latestOrders;
         dashboardOrdersAt = Date.now();
+        await updateDailyPerformance(latestOrders);
         await loadActivityFeed();
         renderUpdates();
         renderNotifications();
@@ -443,6 +602,19 @@ function closeUpdatesSectionOnEsc(e) {
 function buildNotificationItems() {
     const items = [];
     const ai = window.__aiInsightsData || {};
+    realtimeReplenishmentNotifications.forEach(notification => {
+        items.push({
+            icon: "fa-boxes-stacked",
+            flagged: true,
+            nav: notification.inventoryId ? "inventory-view" : "menu-view",
+            productId: notification.productId,
+            inventoryId: notification.inventoryId,
+            replenishmentEventId: notification.id,
+            replenishAction: Boolean(notification.inventoryId),
+            title: notification.title,
+            sub: notification.body
+        });
+    });
     const lowStockProducts = getLowStockNotificationProducts();
     const lowStockInventory = getLowStockInventoryItems();
     const lowStockNames = new Set([
@@ -470,7 +642,7 @@ function buildNotificationItems() {
             nav: "inventory-view",
             inventoryId: inventoryItem._id,
             title: `Supply low — ${inventoryItem.productName}`,
-            sub: `${Number(inventoryItem.stock ?? 0)} left · threshold ${Number(inventoryItem.lowStockThreshold ?? inventoryItem.minStock ?? 10)} · Select to view and restock`
+            sub: `${Number(inventoryItem.stock ?? 0) + Number(inventoryItem.kitchenStock ?? 0)} usable · threshold ${Number(inventoryItem.reorderThreshold ?? inventoryItem.lowStockThreshold ?? inventoryItem.minStock ?? 10)} · Select to view and restock`
         });
     });
 
@@ -538,23 +710,37 @@ function renderNotifications() {
     const items = buildNotificationItems();
     panel.innerHTML = items.length
         ? items.map(item => `
-            <button type="button" class="notification-item${item.flagged ? " notification-item-danger" : ""}"
-                data-nav="${item.nav}"
-                ${item.productId ? `data-menu-product-id="${escapeHtml(item.productId)}"` : ""}
-                ${item.inventoryId ? `data-inventory-id="${escapeHtml(item.inventoryId)}"` : ""}
-                ${item.orderReceiptId ? `data-order-receipt="${escapeHtml(item.orderReceiptId)}"` : ""}
-                aria-label="${escapeHtml(item.title)}">
-                <i class="fas ${item.icon}"></i>
-                <div>
-                    <strong>${escapeHtml(item.title)}</strong>
-                    <span>${escapeHtml(item.sub)}</span>
-                </div>
-            </button>`).join("")
+            <div class="notification-alert-row">
+                <button type="button" class="notification-item${item.flagged ? " notification-item-danger" : ""}"
+                    data-nav="${item.nav}"
+                    ${item.productId ? `data-menu-product-id="${escapeHtml(item.productId)}"` : ""}
+                    ${item.inventoryId ? `data-inventory-id="${escapeHtml(item.inventoryId)}"` : ""}
+                    ${item.orderReceiptId ? `data-order-receipt="${escapeHtml(item.orderReceiptId)}"` : ""}
+                    ${item.replenishmentEventId ? `data-replenishment-event-id="${escapeHtml(item.replenishmentEventId)}"` : ""}
+                    aria-label="${escapeHtml(item.title)}">
+                    <i class="fas ${item.icon}"></i>
+                    <div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.sub)}</span></div>
+                </button>
+                ${item.replenishAction ? `<button type="button" class="notification-replenish-action" data-replenish-inventory="${escapeHtml(item.inventoryId)}">Replenish</button>` : ""}
+            </div>`).join("")
         : `<div class="notification-item"><i class="fas fa-circle-check"></i><div><strong>All clear</strong><span>No alerts right now</span></div></div>`;
+    window.syncDesktopAlertPermissionUi?.(panel);
 
     if (!window.__notifBound) {
         window.__notifBound = true;
         panel.addEventListener("click", event => {
+            const replenishButton = event.target.closest("[data-replenish-inventory]");
+            if (replenishButton) {
+                const inventoryId = replenishButton.dataset.replenishInventory;
+                const item = (allInventory || []).find(entry => String(entry._id) === String(inventoryId));
+                if (typeof closeNotificationDropdown === "function") closeNotificationDropdown();
+                document.querySelector('.nav-btn[data-target="inventory-view"]')?.click();
+                if (typeof prepareInventoryNotification === "function") prepareInventoryNotification(inventoryId);
+                if (item && typeof openRestockModal === "function") {
+                    openRestockModal({ id: item._id, type: "inventory", label: item.productName, item });
+                }
+                return;
+            }
             const item = event.target.closest(".notification-item[data-nav]");
             if (!item) return;
             if (typeof closeNotificationDropdown === "function") closeNotificationDropdown();
@@ -572,8 +758,20 @@ function renderNotifications() {
                 const searchInput = document.getElementById("transactionSearch");
                 if (searchInput) searchInput.value = transactionSearch;
             }
+            if (item.dataset.replenishmentEventId) {
+                realtimeReplenishmentNotifications = realtimeReplenishmentNotifications.filter(
+                    notification => String(notification.id) !== item.dataset.replenishmentEventId
+                );
+                renderNotifications();
+            }
             const navBtn = document.querySelector(`.nav-btn[data-target="${item.getAttribute("data-nav")}"]`);
             if (navBtn) navBtn.click();
+            if (item.dataset.replenishmentEventId && item.dataset.inventoryId) {
+                const inventory = (allInventory || []).find(entry => String(entry._id) === item.dataset.inventoryId);
+                if (inventory && typeof openRestockModal === "function") {
+                    openRestockModal({ id: inventory._id, type: "inventory", label: inventory.productName, item: inventory });
+                }
+            }
         });
     }
 
@@ -587,6 +785,18 @@ function renderNotifications() {
             badge.style.display = "none";
         }
     }
+
+}
+
+if (!window.__adminReplenishmentListenerBound) {
+    window.__adminReplenishmentListenerBound = true;
+    window.addEventListener("pos:replenishment", event => {
+        const notification = event.detail;
+        if (!notification?.id || realtimeReplenishmentNotifications.some(item => item.id === notification.id)) return;
+        realtimeReplenishmentNotifications.unshift(notification);
+        realtimeReplenishmentNotifications = realtimeReplenishmentNotifications.slice(0, 10);
+        renderNotifications();
+    });
 }
 
 // ── Today at a Glance ──────────────────────────────────────────────────────
@@ -774,9 +984,10 @@ async function exportSalesExcel() {
 
         const transactionHeaders = [
             "Order ID", "Date/Time", "Cashier", "Customer", "Mode", "Payment", "Payment Reference",
-            "Status", "Subtotal", "Discount Type", "Discount Amount", "Order Total", "Completed Sales",
-            "Voided Amount", "Refunded Amount", "Tendered", "Change", "Voided By", "Voided At",
-            "Void Reason", "Refunded By", "Refunded At"
+            "Status", "Subtotal", "Discount Type", "Discount IDs", "Customer Name(s)", "Discount Amount",
+            "VAT Rate", "VATable Sales", "VAT Amount", "VAT-Exempt Sales", "Less VAT", "Order Total",
+            "Completed Sales", "Voided Amount", "Refunded Amount", "Tendered", "Change", "Voided By",
+            "Voided At", "Void Reason", "Refunded By", "Refunded At"
         ];
         const itemHeaders = [
             "Order ID", "Date/Time", "Cashier", "Mode", "Payment", "Payment Reference", "Status",
@@ -802,7 +1013,11 @@ async function exportSalesExcel() {
                 orderId, date, String(order.cashier || ""), String(order.customer || ""),
                 String(order.mode || ""), payment, String(order.referenceNo || ""), status,
                 Number(order.subtotal ?? total), String(order.discountType || ""),
-                Number(order.discountAmount || 0), total, status === "Completed" ? total : 0,
+                getAdminDiscountIds(order).join(", "), getAdminDiscountNames(order).join(", "),
+                Number(order.discountAmount || 0), Number(order.vatRate || 0) / 100,
+                Number(order.vatableSales || 0), Number(order.vatAmount || 0),
+                Number(order.vatExemptSales || 0), Number(order.lessVat || 0),
+                total, status === "Completed" ? total : 0,
                 status === "Voided" ? total : 0, status === "Refunded" ? total : 0,
                 Number(order.tendered || 0), Number(order.change || 0), String(order.voidedBy || ""),
                 excelDate(order.voidedAt), String(order.voidReason || ""), String(order.refundedBy || ""),
@@ -822,7 +1037,11 @@ async function exportSalesExcel() {
                     column.width = 24;
                     column.numFmt = "yyyy-mm-dd hh:mm";
                 }
-                if (["Subtotal", "Discount Amount", "Order Total", "Completed Sales", "Voided Amount", "Refunded Amount", "Tendered", "Change", "Unit Price", "Original Line Total"].includes(header)) {
+                if (header === "VAT Rate") {
+                    column.width = 14;
+                    column.numFmt = "0.00%";
+                }
+                if (["Subtotal", "Discount Amount", "VATable Sales", "VAT Amount", "VAT-Exempt Sales", "Less VAT", "Order Total", "Completed Sales", "Voided Amount", "Refunded Amount", "Tendered", "Change", "Unit Price", "Original Line Total"].includes(header)) {
                     column.width = 22;
                     column.numFmt = "#,##0.00;[Red](#,##0.00);-";
                 }
@@ -932,17 +1151,7 @@ async function loadWasteData() {
 }
 
 function updateWasteStat() {
-    const countEl = document.getElementById("wasteCount");
-    if (countEl) {
-        const now = new Date();
-        const monthWaste = (latestWaste || []).filter(entry => {
-            const entryDate = new Date(entry.date);
-            return entryDate.getFullYear() === now.getFullYear() &&
-                entryDate.getMonth() === now.getMonth();
-        });
-        const monthCost = monthWaste.reduce((sum, entry) => sum + Number(entry.totalCost || 0), 0);
-        countEl.innerText = `₱${monthCost.toFixed(2)} · ${monthWaste.length} items`;
-    }
+    updateDailyPerformance(latestOrders);
 }
 
 function renderWasteTopItems(filtered) {
@@ -1078,8 +1287,17 @@ function renderTransactionTable(orders) {
     if (!tbody) return;
 
     const search = String(transactionSearch || "").trim().toLowerCase();
+    const statusFilter = document.getElementById("transactionColumnStatusFilter")?.value || "";
+    const fromDate = document.getElementById("transactionDateFrom")?.value || "";
+    const throughDate = document.getElementById("transactionDateTo")?.value || "";
+    const localDateStamp = value => {
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return "";
+        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    };
     const filtered = orders.filter(order => {
         const dateText = new Date(order.date).toLocaleString();
+        const orderDate = localDateStamp(order.date);
         const values = {
             customer: order.customer,
             cashier: order.cashier,
@@ -1089,7 +1307,8 @@ function renderTransactionTable(orders) {
             totalQuantity: getAdminOrderTotalQuantity(order),
             total: Number(order.total || 0).toFixed(2),
             paymentMethod: order.paymentMethod || "Cash",
-            mode: order.mode || "Dine In"
+            mode: order.mode || "Dine In",
+            status: order.status || "Completed"
         };
         const matchesSearch = !search || [
             values.customer, values.receiptId, values.items
@@ -1097,7 +1316,9 @@ function renderTransactionTable(orders) {
         const matchesColumns = Object.entries(transactionFilters).every(([key, value]) =>
             !value || String(values[key] || "").toLowerCase().includes(value.toLowerCase())
         );
-        return matchesSearch && matchesColumns;
+        const matchesStatus = !statusFilter || values.status === statusFilter;
+        const matchesDate = (!fromDate || orderDate >= fromDate) && (!throughDate || orderDate <= throughDate);
+        return matchesSearch && matchesColumns && matchesStatus && matchesDate;
     });
 
     const totalPages = Math.max(1, Math.ceil(filtered.length / ADMIN_PAGE_SIZE));
@@ -1112,7 +1333,8 @@ function renderTransactionTable(orders) {
     }
 
     if (!visible.length) {
-        tbody.innerHTML = `<tr><td colspan="10" class="tx-empty">${search || Object.values(transactionFilters).some(Boolean)
+        const hasFilters = search || Object.values(transactionFilters).some(Boolean) || statusFilter || fromDate || throughDate;
+        tbody.innerHTML = `<tr><td colspan="11" class="tx-empty">${hasFilters
             ? "No transactions match the current filters."
             : "No transactions yet."
             }</td></tr>`;
@@ -1134,6 +1356,7 @@ function renderTransactionTable(orders) {
             <td>₱${Number(order.total || 0).toFixed(2)}</td>
             <td>${escapeHtml(order.paymentMethod || "Cash")}</td>
             <td>${escapeHtml(order.mode || "Dine In")}</td>
+            <td><span class="order-status-badge order-status-${String(order.status || "Completed").toLowerCase()}">${escapeHtml(order.status || "Completed")}</span></td>
             <td class="tx-action-cell">
                 <button type="button" class="tx-action-btn" data-tx-action="print" aria-label="Print transaction ${escapeHtml(order.receiptId)}"><i class="fas fa-print"></i> Print</button>
                 <button type="button" class="tx-action-btn" data-tx-action="view" aria-label="Preview receipt ${escapeHtml(order.receiptId)}"><i class="fas fa-eye"></i> View</button>
@@ -1161,6 +1384,24 @@ const transactionFilters = {
 function setupTransactionSearch() {
     const input = document.getElementById("transactionSearch");
     setupReceiptPreviewDialog();
+    const statusFilter = document.getElementById("transactionColumnStatusFilter");
+    const fromDate = document.getElementById("transactionDateFrom");
+    const throughDate = document.getElementById("transactionDateTo");
+    [statusFilter, fromDate, throughDate].forEach(filter => {
+        filter?.addEventListener("change", () => {
+            transactionPage = 1;
+            renderTransactionTable(latestOrders || []);
+        });
+    });
+    document.querySelectorAll("[data-tx-filter]").forEach(filterInput => {
+        const key = filterInput.dataset.txFilter;
+        if (!(key in transactionFilters)) return;
+        filterInput.value = "";
+        transactionFilters[key] = "";
+        filterInput.addEventListener("focus", () => {
+            filterInput.readOnly = false;
+        }, { once: true });
+    });
     const tbody = document.getElementById("transactionBody");
     if (tbody) {
         tbody.addEventListener("click", event => {
@@ -1227,6 +1468,53 @@ function showTransactionPreview(order) {
     dialog.showModal();
 }
 
+function getAdminDiscountIds(order) {
+    return Array.isArray(order.discountIds)
+        ? order.discountIds
+        : String(order.discountId || "").split(",").map(value => value.trim()).filter(Boolean);
+}
+
+function getAdminDiscountNames(order) {
+    return Array.isArray(order.discountCustomerNames)
+        ? order.discountCustomerNames
+        : String(order.discountName || "").split(",").map(value => value.trim()).filter(Boolean);
+}
+
+function adminReceiptBreakdownMarkup(order) {
+    const hasTaxBreakdown = ["vatableSales", "vatAmount", "vatExemptSales", "lessVat", "vatRate"]
+        .some(key => order[key] !== undefined);
+    return `
+        ${hasTaxBreakdown ? `
+        <div><span>VATable Sales</span><strong>₱${Number(order.vatableSales || 0).toFixed(2)}</strong></div>
+        <div><span>${Number(order.vatRate || 0)}% VAT Amount</span><strong>₱${Number(order.vatAmount || 0).toFixed(2)}</strong></div>
+        <div><span>VAT-Exempt Sales</span><strong>₱${Number(order.vatExemptSales || 0).toFixed(2)}</strong></div>
+        ${Number(order.lessVat || 0) > 0 ? `<div><span>Less: VAT</span><strong>−₱${Number(order.lessVat).toFixed(2)}</strong></div>` : ""}
+        ` : ""}
+        ${order.discountType ? `<div><span>Less: ${escapeHtml(order.discountType)}</span><strong>−₱${Number(order.discountAmount || 0).toFixed(2)}</strong></div>` : ""}
+    `;
+}
+
+function adminReceiptBreakdownLines(order) {
+    const lines = ["SUBTOTAL               P" + Number(order.subtotal ?? order.total ?? 0).toFixed(2)];
+    const hasTaxBreakdown = ["vatableSales", "vatAmount", "vatExemptSales", "lessVat", "vatRate"]
+        .some(key => order[key] !== undefined);
+    if (hasTaxBreakdown) {
+        lines.push("VATABLE SALES          P" + Number(order.vatableSales || 0).toFixed(2));
+        lines.push(Number(order.vatRate || 0) + "% VAT AMOUNT          P" + Number(order.vatAmount || 0).toFixed(2));
+        lines.push("VAT-EXEMPT SALES       P" + Number(order.vatExemptSales || 0).toFixed(2));
+        if (Number(order.lessVat || 0) > 0) lines.push("LESS VAT              -P" + Number(order.lessVat).toFixed(2));
+    }
+    if (order.discountType) {
+        lines.push(String(order.discountType).toUpperCase() + "             -P" + Number(order.discountAmount || 0).toFixed(2));
+        const ids = getAdminDiscountIds(order);
+        const names = getAdminDiscountNames(order);
+        if (ids.length) lines.push("ID NUMBER(S): " + ids.join(", "));
+        if (names.length) lines.push("CUSTOMER NAME(S): " + names.join(", "));
+        if (ids.length) lines.push("Signature over printed name");
+    }
+    return lines;
+}
+
 function printTransaction(order) {
     if (!order) return;
     const settings = getAdminPrintSettings();
@@ -1268,19 +1556,18 @@ function printTransaction(order) {
             </div>
             <div class="print-items">${items}</div>
             <div class="print-total">
-                ${order.discountType ? `
-                <div><span>Subtotal</span><strong>₱${Number(order.subtotal || order.total || 0).toFixed(2)}</strong></div>
-                <div><span>Senior Discount (20%)</span><strong>−₱${Number(order.discountAmount || 0).toFixed(2)}</strong></div>` : ""}
+                <div><span>Subtotal</span><strong>₱${Number(order.subtotal ?? order.total ?? 0).toFixed(2)}</strong></div>
+                ${adminReceiptBreakdownMarkup(order)}
                 <div><span>Total Quantity</span><strong>${getAdminOrderTotalQuantity(order)}</strong></div>
-                <div><span>Total</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
+                <div><span>Total Amount Due</span><strong>₱${Number(order.total || 0).toFixed(2)}</strong></div>
                 ${String(order.paymentMethod || "").toLowerCase().includes("cash") ? `
                 <div><span>Tendered</span><strong>₱${Number(order.tendered ?? 0).toFixed(2)}</strong></div>
                 <div><span>Change</span><strong>₱${Number(order.change ?? 0).toFixed(2)}</strong></div>` : ""}
             </div>
-            ${order.discountType ? `
+            ${getAdminDiscountIds(order).length ? `
             <div class="print-senior">
-                <div>SC/PWD ID: ${escapeHtml(order.discountId || "")}</div>
-                <div>Name: ${escapeHtml(order.discountName || "")}</div>
+                <div>ID Number(s): ${escapeHtml(getAdminDiscountIds(order).join(", "))}</div>
+                <div>Customer Name(s): ${escapeHtml(getAdminDiscountNames(order).join(", "))}</div>
                 <div class="print-signature-line">Signature over printed name</div>
             </div>` : ""}
             <div class="print-foot">Thank you for your order!<br>Please come again.</div>
@@ -1323,7 +1610,9 @@ function buildTransactionReceiptDocument(order) {
         Status: ${escapeHtml(order.status || "Completed")}</div>
         <table><thead><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${items}</tbody></table>
         <p class="right">Total quantity: <strong>${getAdminOrderTotalQuantity(order)}</strong></p>
-        <p class="right total">Total: ₱${Number(order.total || 0).toFixed(2)}</p>
+        <div class="right">${adminReceiptBreakdownMarkup(order)}</div>
+        <p class="right total">Total Amount Due: ₱${Number(order.total || 0).toFixed(2)}</p>
+        ${getAdminDiscountIds(order).length ? `<p>ID Number(s): ${escapeHtml(getAdminDiscountIds(order).join(", "))}<br>Customer Name(s): ${escapeHtml(getAdminDiscountNames(order).join(", "))}</p>` : ""}
         <p>Payment: ${escapeHtml(order.paymentMethod || "Cash")} · ${escapeHtml(order.mode || "Dine In")}</p>
         </body></html>`;
 }
@@ -1397,19 +1686,12 @@ async function sendAdminReceiptToThermalBridge(order, settings) {
         const right = quantity + "x  P" + amount;
         return left + " ".repeat(Math.max(2, 30 - left.length - right.length)) + right;
     });
-    const total = ["", line];
+    const total = ["", line, ...adminReceiptBreakdownLines(order)];
     total.push("TOTAL QTY              " + getAdminOrderTotalQuantity(order));
-    if (order.discountType) {
-        total.push("SUBTOTAL               P" + Number(order.subtotal || order.total || 0).toFixed(2));
-        total.push("SENIOR DISC(20%)      -P" + Number(order.discountAmount || 0).toFixed(2));
-    }
-    total.push("TOTAL                  P" + Number(order.total || 0).toFixed(2));
+    total.push("TOTAL AMOUNT DUE       P" + Number(order.total || 0).toFixed(2));
     if (String(order.paymentMethod || "").toLowerCase().includes("cash")) {
         total.push("Tendered               P" + Number(order.tendered ?? 0).toFixed(2));
         total.push("Change                 P" + Number(order.change ?? 0).toFixed(2));
-    }
-    if (order.discountType) {
-        total.push(line, "SC/PWD ID: " + String(order.discountId || ""), "Name: " + String(order.discountName || ""), "Signature over printed name");
     }
     total.push(line, "  Thank you! Please come again.", "");
     const text = [
@@ -1616,47 +1898,8 @@ function updateSalesFilterLabel(type) {
     toggle.innerHTML = `${type[0].toUpperCase() + type.slice(1)}${count ? ` <span class="filter-selection-count">${count}</span>` : ""} <i class="fas fa-chevron-down"></i>`;
 }
 
-const DEFAULT_SALES_TARGET = 100000;
-
 function formatPeso(value) {
     return `₱${Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
-}
-
-function getSalesTarget() {
-    const input = document.getElementById("targetSalesInput");
-    const stored = Number.parseFloat(localStorage.getItem("dashboardSalesTarget") || "");
-    const value = Number.parseFloat(input?.value || "");
-    return Number.isFinite(value) && value >= 0
-        ? value
-        : Number.isFinite(stored) && stored >= 0
-            ? stored
-            : DEFAULT_SALES_TARGET;
-}
-
-function updateSalesTargetProgress(total, target) {
-    const progressText = document.getElementById("targetSalesProgressText");
-    const progressBar = document.getElementById("targetSalesProgressBar");
-    const progressTrack = progressBar?.parentElement;
-    const percent = target > 0 ? Math.min(100, (total / target) * 100) : 0;
-    if (progressText) {
-        progressText.textContent = `${formatPeso(total)} / ${formatPeso(target)} (${Math.round(percent)}%)`;
-    }
-    if (progressBar) progressBar.style.width = `${percent}%`;
-    if (progressTrack) progressTrack.setAttribute("aria-valuenow", String(Math.round(percent)));
-}
-
-function setupSalesTargetControl() {
-    const input = document.getElementById("targetSalesInput");
-    if (!input || input.dataset.bound === "true") return;
-    const stored = Number.parseFloat(localStorage.getItem("dashboardSalesTarget") || "");
-    if (Number.isFinite(stored) && stored >= 0) input.value = String(stored);
-    input.dataset.bound = "true";
-    input.addEventListener("change", () => {
-        const target = getSalesTarget();
-        input.value = String(target);
-        localStorage.setItem("dashboardSalesTarget", String(target));
-        renderUsageChart(latestOrders);
-    });
 }
 
 function renderSalesCharts(orders, products, range = activeSalesRange) {
@@ -1671,6 +1914,7 @@ function renderSalesCharts(orders, products, range = activeSalesRange) {
     const filteredOrders = filterOrdersByRange(orders, range);
 
     const dailyTotals = filteredOrders.reduce((acc, order) => {
+        if (!isCompletedOrder(order)) return acc;
         const day = new Date(order.date).toLocaleDateString();
         acc[day] = (acc[day] || 0) + Number(order.total || 0);
         return acc;
@@ -1714,31 +1958,51 @@ function renderSalesCharts(orders, products, range = activeSalesRange) {
         }
     });
 
-    const categoryByProduct = (products || []).reduce((map, product) => {
-        map[product.name] = product.category || "Unknown";
-        return map;
-    }, {});
+    const categoryByProductId = new Map();
+    const categoryByProductName = new Map();
+    const productNamesById = new Map();
+    (products || []).forEach(product => {
+        const category = String(product.category || "Unknown").trim();
+        categoryByProductId.set(String(product._id || ""), category);
+        categoryByProductName.set(String(product.name || "").trim().toLowerCase(), category);
+        productNamesById.set(String(product._id || ""), product.name);
+    });
 
-    const radarTitleEl = document.getElementById("radarCardTitle");
-    const itemSource = (products || []).filter(product => (product.category || "Unknown") === activeRadarCategory);
-
-    const itemCounts = {};
-    itemSource.forEach(product => { itemCounts[product.name] = 0; });
-
+    const itemCounts = new Map();
+    const activeCategoryKey = String(activeRadarCategory || "").trim().toLowerCase();
     filteredOrders.forEach(order => {
+        if (!isCompletedOrder(order)) return;
         (order.items || []).forEach(item => {
-            const category = categoryByProduct[item.name] || item.category || "Unknown";
-            if (category === activeRadarCategory) {
-                const key = item.name || "Unknown";
-                itemCounts[key] = (itemCounts[key] || 0) + Number(item.quantity || 0);
-            }
+            const productId = String(item.productId || item._id || "");
+            const category = categoryByProductId.get(productId)
+                || categoryByProductName.get(String(item.name || "").trim().toLowerCase())
+                || item.category
+                || "Unknown";
+            if (String(category).trim().toLowerCase() !== activeCategoryKey) return;
+            const key = productId || `name:${String(item.name || "Unknown").trim().toLowerCase()}`;
+            const current = itemCounts.get(key) || { name: "", quantity: 0 };
+            current.name = productNamesById.get(productId) || item.name || "Unknown";
+            current.quantity += Number(item.quantity || 0);
+            itemCounts.set(key, current);
         });
     });
 
-    const chartLabels = Object.keys(itemCounts)
-        .sort((a, b) => itemCounts[b] - itemCounts[a])
+    const chartItems = [...itemCounts.values()].filter(item => item.quantity > 0)
+        .sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name))
         .slice(0, 20);
-    const chartData = chartLabels.map(label => itemCounts[label]);
+    const emptyMessage = document.getElementById("itemsPerformanceEmpty");
+    if (!chartItems.length) {
+        if (itemsRadarChart) itemsRadarChart.destroy();
+        itemsRadarChart = null;
+        radarCanvas.classList.add("hidden");
+        emptyMessage?.classList.remove("hidden");
+        if (radarCanvas.parentElement) radarCanvas.parentElement.style.height = "220px";
+        return;
+    }
+    radarCanvas.classList.remove("hidden");
+    emptyMessage?.classList.add("hidden");
+    const chartLabels = chartItems.map(item => item.name);
+    const chartData = chartItems.map(item => item.quantity);
     if (radarCanvas.parentElement) {
         radarCanvas.parentElement.style.height = `${Math.max(280, Math.min(chartLabels.length * 34, 620))}px`;
     }
@@ -1754,7 +2018,7 @@ function renderSalesCharts(orders, products, range = activeSalesRange) {
                 data: chartData,
                 backgroundColor: "#a67c52",
                 borderRadius: 6,
-                barThickness: 14,
+                maxBarThickness: 24,
                 categoryPercentage: 0.78,
                 barPercentage: 0.82
             }]
@@ -1781,7 +2045,6 @@ function renderUsageChart(orders, range = activeSalesRange) {
 
     const usageCanvas = document.getElementById("usageBarChart");
     if (!usageCanvas) return;
-    setupSalesTargetControl();
     const filteredOrders = filterOrdersByRange(orders, range);
 
     const dailyRevenue = {};
@@ -1819,10 +2082,6 @@ function renderUsageChart(orders, range = activeSalesRange) {
         }
     }
 
-    const selectedRevenue = revenueByLabel.reduce((sum, value) => sum + Number(value || 0), 0);
-    const target = getSalesTarget();
-    updateSalesTargetProgress(selectedRevenue, target);
-
     if (usageBarChart) usageBarChart.destroy();
 
     usageBarChart = new Chart(usageCanvas, {
@@ -1834,7 +2093,10 @@ function renderUsageChart(orders, range = activeSalesRange) {
                 label: "Revenue",
                 data: revenueByLabel,
                 backgroundColor: "#4e73df",
-                yAxisID: "y"
+                yAxisID: "y",
+                maxBarThickness: 56,
+                barPercentage: 0.55,
+                categoryPercentage: 0.65
             }, {
                 type: "line",
                 label: "Orders",
@@ -1844,16 +2106,6 @@ function renderUsageChart(orders, range = activeSalesRange) {
                 fill: true,
                 tension: 0.3,
                 yAxisID: "y1"
-            }, {
-                type: "line",
-                label: "Target sales",
-                data: labels.map(() => target),
-                borderColor: "#f6c23e",
-                borderDash: [7, 5],
-                pointRadius: 0,
-                borderWidth: 2,
-                fill: false,
-                yAxisID: "y"
             }]
         },
         options: {
@@ -1886,16 +2138,37 @@ function renderUsageChart(orders, range = activeSalesRange) {
 
 // ── Category filter pills (Items Performance radar) ────────────────────────
 
-function setupCategoryPills() {
+async function setupCategoryPills() {
     const container = document.querySelector(".category-pills");
     if (!container) return;
 
-    const categories = [...new Set((allProducts || []).map(p => p.category || "Unknown"))];
+    if (!salesMenuCategoriesLoaded) {
+        try {
+            const response = await apiFetch("/api/reference/categories?scope=Menu");
+            if (!response.ok) throw new Error("Could not load active menu categories.");
+            const payload = await response.json();
+            salesMenuCategories = (Array.isArray(payload) ? payload : [])
+                .filter(category => category.status === "Active")
+                .map(category => String(category.name || "").trim())
+                .filter(Boolean);
+            salesMenuCategoriesLoaded = true;
+        } catch (err) {
+            console.error("Sales category filters could not load active references:", err);
+            salesMenuCategories = [];
+        }
+    }
+    const categories = salesMenuCategories.length
+        ? salesMenuCategories
+        : [...new Set((allProducts || []).map(product => String(product.category || "").trim()).filter(Boolean))];
     if (!activeRadarCategory || !categories.includes(activeRadarCategory)) {
         activeRadarCategory = categories[0] || "";
     }
     const key = categories.join("|");
-    if (builtPillCategories === key) return;
+    if (builtPillCategories === key) {
+        container.querySelectorAll(".pill").forEach(pill =>
+            pill.classList.toggle("active", pill.dataset.category === activeRadarCategory));
+        return;
+    }
     builtPillCategories = key;
 
     container.innerHTML = categories.map(category => `
@@ -1911,6 +2184,18 @@ function setupCategoryPills() {
             renderSalesCharts(latestOrders, allProducts);
         });
     });
+
+    const salesRoot = document.getElementById("sales-view");
+    if (salesRoot && salesRoot.dataset.itemsPerformanceBound !== "true") {
+        salesRoot.dataset.itemsPerformanceBound = "true";
+        salesRoot.addEventListener("admin:subtab-change", event => {
+            if (event.detail?.view !== "items") return;
+            void setupCategoryPills().then(() => {
+                renderSalesCharts(latestOrders, allProducts);
+                requestAnimationFrame(() => itemsRadarChart?.resize());
+            });
+        });
+    }
 }
 
 // ── Sales Range Filter Tabs (Day / Week / Month / All) ─────────────────────

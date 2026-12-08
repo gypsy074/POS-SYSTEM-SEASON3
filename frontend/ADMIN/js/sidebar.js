@@ -48,6 +48,7 @@ function setupSidebarNavigation() {
             if (activePanelId === "menu-view")      loadLiveMenuData();
             if (activePanelId === "users-view")     loadLiveUserData();
             if (activePanelId === "inventory-view") loadLiveInventoryData();
+            if (activePanelId === "returns-view") loadReturnData();
             if (activePanelId === "waste-view") loadWasteData();
             if (activePanelId === "audit-view") loadAuditData();
             if (activePanelId === "settings-view") loadSettings();

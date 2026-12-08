@@ -785,6 +785,17 @@ body.banner-visible .app-container {
   color: #2e7d32;
 }
 
+.notification-replenish-action {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e9f5ec;
+  color: #237a3b;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
 button.notification-item {
   width: 100%;
   border: 0;
@@ -1135,6 +1146,18 @@ button.notification-item:focus-visible {
   border: 1px solid #ead9c8;
   border-radius: 12px;
   background: #fffaf5;
+}
+
+.senior-discount-panel .discount-calculation-info {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid #e6c997;
+  border-left: 4px solid #ba8645;
+  border-radius: 8px;
+  background: #fff8e9;
+  color: #5b4427;
+  font-size: 0.72rem;
+  line-height: 1.4;
 }
 
 .senior-discount-toggle {
@@ -1553,6 +1576,45 @@ qty-pill {
 }
 .waste-cancel-btn:hover {
   background: #e5c1a4;
+}
+
+.notification-alert-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 4px;
+}
+
+.notification-alert-row .notification-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.notification-replenish-action,
+.enable-desktop-alerts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border: 1px solid #15803d;
+  border-radius: 8px;
+  background: #16a34a;
+  color: #fff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.enable-desktop-alerts {
+  width: calc(100% - 12px);
+  margin: 6px;
+  border-color: var(--accent-brown);
+  background: var(--accent-brown);
 }
 
 .wrong-order-btn.flagged:hover {
@@ -4119,6 +4181,12 @@ body.dark .senior-discount-fields input {
   background: #241f1a;
   border-color: #4a4036;
   color: var(--text-dark);
+}
+
+body.dark .discount-calculation-info {
+  border-color: #775a2d;
+  background: #302719;
+  color: #ead9b6;
 }
 
 body.dark .history-close-btn:hover {

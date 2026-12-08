@@ -7,7 +7,8 @@
      3. js/sidebar.js          — setupSidebarNavigation
      4. js/header.js           — setupHeaderActions, setupGlobalSearch, refreshCurrentPanel
      5. js/dashboard.js        — loadLiveDashboardData, renderTransactionTable, renderSalesCharts
-     6. js/menu.js             — all menu CRUD + image upload
+     6. js/references.js       — reference category cache and Reference Tables
+     7. js/menu.js             — all menu CRUD + image upload
      7. js/users.js            — all user CRUD
      8. js/inventory.js        — all inventory CRUD
      9. admin.js               ← this file (runs last, everything is already defined)
@@ -142,7 +143,7 @@ async function guardAdminPage() {
         currentAdminId = String(data.id || "");
         currentAdminUsername = String(data.username || "").trim().toLowerCase();
         if (data.role === "Manager") {
-            document.querySelectorAll(".nav-btn[data-target='users-view'], .nav-btn[data-target='audit-view'], .nav-btn[data-target='settings-view']")
+            document.querySelectorAll(".nav-btn[data-target='users-view'], .nav-btn[data-target='audit-view'], .nav-btn[data-target='settings-view'], .nav-btn[data-target='reference-view']")
                 .forEach(button => {
                     button.style.display = "none";
                     button.setAttribute("aria-hidden", "true");
@@ -155,15 +156,63 @@ async function guardAdminPage() {
     }
 }
 
+function setupAdminSubTabs() {
+    document.querySelectorAll("[data-subtab-root]").forEach(root => {
+        const tabs = Array.from(root.querySelectorAll(".admin-subtab[data-subtab]"));
+        if (!tabs.length) return;
+
+        const activate = tab => {
+            const activeView = tab.dataset.subtab;
+            root.dataset.activeSubtab = activeView;
+            tabs.forEach(item => {
+                const isActive = item === tab;
+                item.classList.toggle("active", isActive);
+                item.setAttribute("aria-pressed", String(isActive));
+            });
+            root.querySelectorAll("[data-subtab-views]").forEach(content => {
+                const views = content.dataset.subtabViews.split(/\s+/);
+                content.hidden = !views.includes(activeView);
+            });
+            root.dispatchEvent(new CustomEvent("admin:subtab-change", { detail: { view: activeView } }));
+            requestAnimationFrame(() => {
+                [salesLineChart, usageBarChart, itemsRadarChart].forEach(chart => chart?.resize());
+            });
+        };
+
+        tabs.forEach(tab => tab.addEventListener("click", () => activate(tab)));
+        root.querySelectorAll("[data-subtab-jump]").forEach(button => {
+            button.addEventListener("click", () => {
+                const target = tabs.find(tab => tab.dataset.subtab === button.dataset.subtabJump);
+                if (target) activate(target);
+            });
+        });
+        activate(tabs.find(tab => tab.classList.contains("active")) || tabs[0]);
+    });
+}
+
 // ── Application Bootstrap ──────────────────────────────────────────────────
 
 document.addEventListener("DOMContentLoaded", async () => {
     if (!await guardAdminPage()) return;
+    try {
+        await Promise.all([
+            loadReferenceCategories("Menu"),
+            loadReferenceCategories("Inventory"),
+            loadReferenceUnits()
+        ]);
+    } catch (err) {
+        console.error("Reference categories are unavailable:", err);
+        showToast(err.message, "error");
+    }
 
     // Components
+    setupAdminSubTabs();
     setupSidebarNavigation();
     setupHeaderActions();
     setupGlobalSearch();
+    setupReferenceTables();
+    setupSalesTargetReport();
+    setupReturns();
 
     // Menu module
     setupMenuTableSelection();
@@ -239,6 +288,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     Promise.allSettled([dashboardLoad, menuLoad, notificationLoad]).then(() => {
         renderSalesCharts(latestOrders, allProducts);
         populateInventoryLinkSelect();
+        const query = new URLSearchParams(window.location.search);
+        const inventoryId = query.get("focusInventory");
+        const receiveStock = query.get("receiveStock") === "1";
+        const productId = query.get("focusMenu");
+        if (inventoryId) {
+            prepareInventoryNotification(inventoryId);
+            document.querySelector('.nav-btn[data-target="inventory-view"]')?.click();
+            if (receiveStock) {
+                const item = (allInventory || []).find(entry => String(entry._id) === String(inventoryId));
+                if (item) openRestockModal({ id: item._id, type: "inventory", label: item.productName, item });
+            }
+        } else if (productId) {
+            prepareMenuProductNotification(productId);
+            document.querySelector('.nav-btn[data-target="menu-view"]')?.click();
+        }
+        if (inventoryId || productId) {
+            window.history.replaceState(null, "", window.location.pathname);
+        }
     });
 
     // Profile + waste modules

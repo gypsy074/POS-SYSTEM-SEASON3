@@ -26,7 +26,6 @@ function setupMenuTableSelection() {
     if (!menuTableBody) return;
 
     menuTableBody.addEventListener("click", event => {
-        if (event.target.closest(".restock-btn")) return;
         const row = event.target.closest("tr[data-product-id]");
         if (!row) return;
 
@@ -372,9 +371,8 @@ function setupCategoryManager() {
 
 async function loadCategories() {
     try {
-        const response = await apiFetch("/api/categories");
-        if (!response.ok) throw new Error("Failed to pull categories");
-        const categories = (await response.json()) || [];
+        const references = await loadReferenceCategories("Menu");
+        const categories = references.filter(category => category.status === "Active").map(category => category.name);
         populateCategorySelect(categories);
         renderCategoryManager(categories);
     } catch (err) {
@@ -385,19 +383,11 @@ async function loadCategories() {
 function populateCategorySelect(categories) {
     const select = document.getElementById("categorySelect");
     if (!select) return;
-    const current = select.value || "Coffee";
+    const current = select.value;
     select.innerHTML = categories
         .map(cat => `<option value="${escapeHtml(cat)}">${escapeHtml(cat)}</option>`)
-        .join("") || `<option value="Coffee">Coffee</option>`;
-    if (categories.includes(current)) {
-        select.value = current;
-    } else if (current) {
-        const option = document.createElement("option");
-        option.value = current;
-        option.textContent = current;
-        select.appendChild(option);
-        select.value = current;
-    }
+        .join("") || `<option value="">Add an active menu category in Reference Menu</option>`;
+    select.value = categories.includes(current) ? current : (categories[0] || "");
 }
 
 function renderCategoryManager(categories) {
@@ -713,8 +703,8 @@ function renderMenuTable(products) {
             </td>
             <td><span class="menu-availability-badge menu-availability-${availability}">${stockLabel}</span></td>
             <td>${escapeHtml(product.date)}</td>
-            <td><button type="button" class="restock-btn" data-restock-id="${escapeHtml(product._id)}" data-restock-type="menu"
-                aria-label="Restock ${escapeHtml(product.name)}">+ Restock</button></td>
+            <td><button type="button" class="reference-action-btn menu-edit-btn"
+                aria-label="Edit ${escapeHtml(product.name)}">Edit</button></td>
         </tr>
     `;
     }).join("") || `<tr><td colspan="7" class="tx-empty">No menu items match the current filter.</td></tr>`;

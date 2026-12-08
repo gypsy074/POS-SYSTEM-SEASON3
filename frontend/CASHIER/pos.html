@@ -13,7 +13,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS">
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png">
     <link rel="stylesheet" href="/js/pwa.css?v=5">
-    <link rel="stylesheet" href="pos.css?v=4" />
+    <link rel="stylesheet" href="pos.css?v=5" />
     <link
       rel="stylesheet"
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
@@ -294,16 +294,14 @@
               type="number"
               id="wasteQty"
               placeholder="Qty"
-              min="0"
-              step="0.01"
+              min="1"
+              max="999"
+              step="1"
+              value="1"
+              inputmode="numeric"
             />
-            <input
-              type="number"
-              id="wastePrice"
-              placeholder="Total cost"
-              min="0"
-              step="0.01"
-            />
+            <input type="number" id="wasteUnitCost" placeholder="Unit cost" readonly aria-label="Database unit cost" />
+            <input type="number" id="wastePrice" placeholder="Total cost" readonly aria-label="Calculated total cost" />
           </div>
           <div class="waste-actions">
             <button type="button" class="waste-save-btn" id="wasteSaveBtn">
@@ -323,43 +321,43 @@
             <span class="total-price" id="totalPrice">₱0.00</span>
           </div>
           <div class="discount-summary hidden" id="discountSummary">
-            <span>Senior Discount (20%)</span>
+            <span id="discountSummaryLabel">Discount</span>
             <span class="discount-amount" id="discountAmountLabel">−₱0.00</span>
           </div>
 
           <button
             type="button"
             class="senior-discount-chip"
-            id="seniorDiscountChip"
+            id="checkoutDiscountChip"
             aria-expanded="false"
           >
             <i class="fa-solid fa-id-card"></i>
-            <span>Senior (20%)</span>
+            <span id="checkoutDiscountLabel">Discount</span>
             <i class="fa-solid fa-chevron-down senior-chip-chevron"></i>
           </button>
-          <div class="senior-discount-panel hidden" id="seniorDiscountPanel">
-            <label class="senior-discount-toggle">
-              <input type="checkbox" id="seniorDiscountToggle" />
-              <span class="senior-discount-label">Apply 20% discount</span>
-            </label>
-            <div
-              class="senior-discount-fields hidden"
-              id="seniorDiscountFields"
-            >
-              <input
-                type="text"
-                id="seniorIdInput"
-                placeholder="SC/PWD ID number"
-                maxlength="40"
+          <div class="senior-discount-panel hidden" id="checkoutDiscountPanel">
+            <label class="senior-discount-label" for="checkoutDiscountSelect">Discount type</label>
+            <select id="checkoutDiscountSelect">
+              <option value="">No discount</option>
+            </select>
+            <p class="discount-calculation-info">VAT-exempt discounts remove VAT from eligible unit prices before applying the discount. Standard discounts apply to eligible items under the normal VAT policy. The receipt prints the VATable Sales, VAT Amount, VAT-Exempt Sales, Less VAT, Less Discount, and Total Due breakdown.</p>
+            <div class="senior-discount-fields hidden" id="checkoutDiscountFields">
+              <label for="discountIdsInput">ID number(s), one per line</label>
+              <textarea
+                id="discountIdsInput"
+                rows="2"
+                maxlength="1000"
+                placeholder="Enter one qualifying ID per line"
                 autocomplete="off"
-              />
-              <input
-                type="text"
-                id="seniorNameInput"
-                placeholder="Customer name"
-                maxlength="80"
+              ></textarea>
+              <label for="discountCustomerNamesInput">Customer name(s), one per line in matching order</label>
+              <textarea
+                id="discountCustomerNamesInput"
+                rows="2"
+                maxlength="2000"
+                placeholder="Enter the name for each ID"
                 autocomplete="off"
-              />
+              ></textarea>
             </div>
           </div>
 
@@ -637,7 +635,8 @@
 
     <script src="../js/lottie-anim.js"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
-    <script src="pos.js?v=9"></script>
+    <script src="../js/replenishment.js?v=2"></script>
+    <script src="pos.js?v=11"></script>
     <script src="../ADMIN/js/account.js?v=44"></script>
     <script src="../js/logoutTransition.js"></script>
     <script src="/js/pwa.js?v=2"></script>

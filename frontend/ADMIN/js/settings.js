@@ -13,6 +13,7 @@ async function loadSettings() {
     const statusLine = document.getElementById("smtpStatusLine");
     if (!recipientsBox) return;
 
+    if (currentAdminRole === "Admin") await loadTaxDiscountPolicy();
     try {
         const response = await apiFetch("/api/settings/owner-alerts");
         if (!response.ok) throw new Error("Failed to load settings.");
@@ -50,6 +51,9 @@ async function loadSettings() {
 function setupSettingsForm() {
     const saveBtn = document.getElementById("saveAlertSettingsBtn");
     const testBtn = document.getElementById("testAlertEmailBtn");
+    const taxSaveBtn = document.getElementById("saveTaxDiscountSettingsBtn");
+
+    taxSaveBtn?.addEventListener("click", saveTaxDiscountPolicy);
 
     saveBtn?.addEventListener("click", async () => {
         const recipientsBox = document.getElementById("alertRecipients");
@@ -67,6 +71,7 @@ function setupSettingsForm() {
             recipientsBox.focus();
             return;
         }
+
         if (recipients.length > 5) {
             showToast("Maximum of 5 recipient emails.", "warning");
             return;
@@ -120,4 +125,53 @@ function setupSettingsForm() {
             testBtn.disabled = false;
         }
     });
+}
+
+async function loadTaxDiscountPolicy() {
+    try {
+        const response = await apiFetch("/api/settings/tax-discounts");
+        if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || "Failed to load tax and discount settings.");
+        }
+        const policy = await response.json();
+        document.getElementById("vatRateInput").value = String(policy.vatRate ?? 12);
+        document.getElementById("pricesVatInclusiveToggle").checked = Boolean(policy.pricesVatInclusive);
+        document.getElementById("maxEligibleItemsPerIdInput").value = String(policy.maxEligibleItemsPerId ?? 1);
+    } catch (err) {
+        console.error("Tax and discount settings load failed:", err);
+        showToast(err.message, "error");
+    }
+}
+
+async function saveTaxDiscountPolicy() {
+    const button = document.getElementById("saveTaxDiscountSettingsBtn");
+    const payload = {
+        vatRate: Number(document.getElementById("vatRateInput").value),
+        pricesVatInclusive: document.getElementById("pricesVatInclusiveToggle").checked,
+        maxEligibleItemsPerId: Number(document.getElementById("maxEligibleItemsPerIdInput").value)
+    };
+    if (!Number.isFinite(payload.vatRate) || payload.vatRate < 0 || payload.vatRate > 100
+        || !Number.isInteger(payload.maxEligibleItemsPerId) || payload.maxEligibleItemsPerId < 1) {
+        showToast("Enter a VAT rate from 0 to 100 and an eligible item limit of at least 1.", "warning");
+        return;
+    }
+    if (button) button.disabled = true;
+    try {
+        const response = await apiFetch("/api/settings/tax-discounts", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const result = await response.json().catch(() => null);
+            throw new Error(result?.error || "Failed to save tax and discount settings.");
+        }
+        showToast("Tax and discount settings saved. New orders will use this policy.");
+    } catch (err) {
+        console.error("Tax and discount settings save failed:", err);
+        showToast(err.message, "error");
+    } finally {
+        if (button) button.disabled = false;
+    }
 }
