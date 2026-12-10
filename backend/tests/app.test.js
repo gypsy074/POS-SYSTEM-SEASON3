@@ -1008,6 +1008,20 @@ describe('Inventory batches and receiving', () => {
         expect(response.body.error).toMatch(/whole number from 1 to 999/);
     });
 
+    test('kitchen transfers update both stock locations', async () => {
+        const supply = await createSupply('TestKitchenTransfer');
+        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2099-12-31', unitCost: 1 });
+
+        const response = await request(app)
+            .post(`/api/inventory/${supply._id}/transfer-to-kitchen`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 1 });
+
+        expect(response.status).toBe(200);
+        expect(response.body.stock).toBe(1);
+        expect(response.body.kitchenStock).toBe(1);
+    });
+
     async function createSupply(name, stock = 0, menuProductIds = []) {
         const response = await request(app)
             .post('/api/inventory')

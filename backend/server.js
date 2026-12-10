@@ -844,6 +844,15 @@ async function usableInventoryQuantity(item) {
     return usableQuantityFromBatches(item, await ensureInventoryBatchCoverage(item));
 }
 
+async function restoreInventoryBatchDeductions(deductions) {
+    for (const deduction of deductions) {
+        await InventoryBatch.updateOne(
+            { _id: deduction.batchId },
+            { $inc: { remainingQuantity: deduction.quantity } }
+        );
+    }
+}
+
 async function refreshInventoryStock(item) {
     item.stock = await usableInventoryQuantity(item);
     item.status = item.stock > 0 ? 'Available' : 'Sold Out';
@@ -908,9 +917,7 @@ async function consumeInventoryBatches(item, quantity, options = {}) {
             { returnDocument: 'after' }
         );
         if (!updated) {
-            for (const deduction of deductions) {
-                await InventoryBatch.updateOne({ _id: deduction.batchId }, { $inc: { remainingQuantity: deduction.quantity } });
-            }
+            await restoreInventoryBatchDeductions(deductions);
             return null;
         }
         remaining -= taken;
@@ -918,7 +925,7 @@ async function consumeInventoryBatches(item, quantity, options = {}) {
         deductions.push({ batchId: String(batch._id), quantity: taken });
     }
     if (options.markUsed) item.lastUsedAt = new Date();
-    await refreshInventoryStock(item);
+    if (!options.deferRefresh) await refreshInventoryStock(item);
     return { batches, deductions, lossValue: Number(lossValue.toFixed(2)) };
 }
 
@@ -3034,14 +3041,21 @@ app.post('/api/inventory/:id/transfer-to-kitchen', authRequired(['Admin', 'Manag
         }
         const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
         if (!item) return res.status(404).json({ error: 'Inventory item not found.' });
-        const consumed = await consumeInventoryBatches(item, quantity);
+        const consumed = await consumeInventoryBatches(item, quantity, { deferRefresh: true });
         if (!consumed) return res.status(409).json({ error: 'Transfer quantity exceeds available main inventory stock.' });
+        const stock = await usableInventoryQuantity(item);
         const updated = await InventoryItem.findOneAndUpdate(
             idMatchFilter(item._id),
-            { $inc: { kitchenStock: quantity } },
+            {
+                $inc: { kitchenStock: quantity },
+                $set: { stock, status: stock > 0 ? 'Available' : 'Sold Out' }
+            },
             { new: true }
         );
-        await refreshInventoryStock(updated);
+        if (!updated) {
+            await restoreInventoryBatchDeductions(consumed.deductions);
+            return res.status(404).json({ error: 'Inventory item was removed before the transfer completed. Refresh inventory and try again.' });
+        }
         await syncProductsFromInventory(updated.menuProductIds.concat(updated.menuProductId || []));
         writeLog('inventory.kitchen-transfer', req.user.username, String(updated._id),
             `Transferred ${quantity} ${updated.unit} of "${updated.productName}" to Kitchen Stock`);
