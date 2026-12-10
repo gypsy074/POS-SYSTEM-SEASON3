@@ -2810,6 +2810,13 @@ body.dark {
   --text-dark: #e8dccb;
 }
 
+body.dark input[type="date"] {
+  background: #33271d;
+  border-color: #6a523b;
+  color: #f0e2d0;
+  color-scheme: dark;
+}
+
 body.dark .sidebar,
 body.dark .admin-header,
 body.dark .server-status,
@@ -6270,6 +6277,14 @@ body.dark .transactions-section .transaction-filter-row input {
   background: #241b12;
   border-color: #4a3a2c;
   color: #e8dccb;
+}
+
+body.dark .transactions-report-filters input[type="date"],
+body.dark .transactions-scroll .transaction-filter-row select {
+  background: #241b12;
+  border-color: #4a3a2c;
+  color: #e8dccb;
+  color-scheme: dark;
 }
 
 body.dark .transactions-section .transaction-filter-row input::placeholder {
