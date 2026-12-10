@@ -245,7 +245,7 @@ function getNotificationProductStock(product) {
     const linkedStock = supplies.length
         ? Math.min(...supplies.map(item =>
             Math.floor(Math.max(0,
-                (Number(item.stock) || 0) + (Number(item.kitchenStock) || 0)
+                Number(item.stock) || 0
             ) / Math.max(0.001, Number(item.unitsPerSale) || 1))
         ))
         : null;
@@ -274,14 +274,14 @@ function getMenuProductNotificationStock(product) {
 
 function getLowStockInventoryItems() {
     const statusFor = item => {
-        const usableSupply = Number(item.stock ?? 0) + Number(item.kitchenStock ?? 0);
+        const usableSupply = Number(item.stock ?? 0);
         const threshold = Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? 0);
         const storedMax = Number(item.maxStock);
         const maxStock = Number.isFinite(storedMax) && storedMax > 0
             ? storedMax
             : Math.max(usableSupply, threshold * 4, 1);
         return typeof computeMenuStockStatus === "function"
-            ? computeMenuStockStatus(item.stock, item.kitchenStock, maxStock, item.unitsPerSale, threshold)
+            ? computeMenuStockStatus(item.stock, maxStock, item.unitsPerSale, threshold)
             : { usableSupply, percentage: 0, status: usableSupply <= 0 ? "Out of Stock" : usableSupply <= threshold ? "Low Stock" : "Fresh / In Stock" };
     };
     return (allInventory || [])
@@ -577,7 +577,7 @@ function renderUpdates() {
                 html += "</div>";
                 groupOpen = false;
             }
-            html += `<div class="update-section-group"><div class="update-section">${escapeHtml(update.section)}<button type="button" class="update-section-toggle" aria-label="Expand section"><span class="update-section-count"></span><i class="fas fa-chevron-down"></i></button></div>`;
+            html += `<div class="update-section-group"><div class="update-section">${escapeHtml(update.section)}<button type="button" class="update-section-toggle" aria-haspopup="dialog" aria-label="View all ${escapeHtml(update.section.toLowerCase())} updates"><span class="update-section-count"></span><i class="fas fa-chevron-down" aria-hidden="true"></i></button></div>`;
             groupOpen = true;
         } else {
             if (!listOpen) {
@@ -698,7 +698,7 @@ function buildNotificationItems() {
     });
 
     lowStockInventory.forEach(inventoryItem => {
-        const usableStock = Number(inventoryItem.stock ?? 0) + Number(inventoryItem.kitchenStock ?? 0);
+        const usableStock = Number(inventoryItem.stock ?? 0);
         const outOfStock = usableStock <= 0;
         items.push({
             key: `inventory-stock:${inventoryItem._id}:${outOfStock ? "out" : "low"}`,

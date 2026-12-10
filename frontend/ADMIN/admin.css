@@ -703,22 +703,38 @@ body.dark .snapshot-chip strong {
 .updates-panel h3 {
   font-size: 1.1rem;
   color: #8e6a46;
-  margin: 0 0 15px 0;
+  margin: 0 0 8px 0;
 }
 
 .update-list {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 7px;
+  overflow: hidden;
 }
 
-.update-section-group + .update-section-group {
-  margin-top: 4px;
+.update-section-group {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  padding: 5px 8px;
+  overflow: hidden;
+  border: 1px solid #eadfd3;
+  border-radius: 10px;
+  background: #fffdf9;
 }
 
 .update-section-list {
-  max-height: 110px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding-right: 4px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .update-section-list::-webkit-scrollbar {
@@ -735,11 +751,21 @@ body.dark .update-section-list::-webkit-scrollbar-thumb {
   background: #4a3a2c;
 }
 
+body.dark .update-section-group {
+  border-color: #4a3a2c;
+  background: #2e2417;
+}
+
+body.dark .update-item {
+  border-bottom-color: #4a3a2c;
+}
+
 .update-item {
   display: flex;
   align-items: center;
-  gap: 15px;
-  padding: 10px 0;
+  min-width: 0;
+  gap: 10px;
+  padding: 7px 0;
   border-bottom: 1px solid #f1f1f1;
 }
 
@@ -780,15 +806,14 @@ body.dark .update-section-list::-webkit-scrollbar-thumb {
 
 .update-section {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: space-between;
-  cursor: pointer;
   user-select: none;
   transition: color 0.2s ease;
-}
-
-.update-section:hover {
-  color: var(--accent-brown);
+  border-top: 0;
+  padding: 2px 0 5px;
+  margin: 0;
 }
 
 /* Right-side expand button (count + chevron) */
@@ -796,7 +821,10 @@ body.dark .update-section-list::-webkit-scrollbar-thumb {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 9px;
+  min-width: 44px;
+  min-height: 30px;
+  justify-content: center;
+  padding: 4px 9px;
   margin-left: 8px;
   font-size: 0.58rem;
   font-weight: 800;
@@ -885,14 +913,17 @@ body.dark .update-section:hover {
 .update-text {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 .update-text strong {
   font-size: 0.9rem;
   color: #111;
+  overflow-wrap: anywhere;
 }
 .update-text span {
   font-size: 0.8rem;
   color: #555;
+  overflow-wrap: anywhere;
 }
 
 /* Global Management Table Components */
@@ -2486,6 +2517,11 @@ body.dark .filter-option:hover {
   flex-direction: column;
   gap: 15px;
   min-width: 0;
+}
+
+#inventoryModalOverlay .form-row-group[hidden],
+#inventoryModalOverlay .inventory-hint[hidden] {
+  display: none !important;
 }
 
 .form-row-wide {
@@ -6616,7 +6652,7 @@ body.dark .transactions-section .transaction-filter-row input:focus {
 }
 
 .sales-target-table {
-  min-width: 980px;
+  min-width: 1200px;
 }
 
 .sales-target-table td,
@@ -6637,6 +6673,23 @@ body.dark .transactions-section .transaction-filter-row input:focus {
 
 .reference-form-row input {
   flex: 1 1 240px;
+}
+
+#reference-view[data-active-subtab="inventory"] .reference-form-row > label {
+  flex: 0 1 220px;
+}
+
+#reference-view[data-active-subtab="inventory"] .reference-form-row input {
+  flex: 0 0 38px;
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  box-sizing: border-box;
+}
+
+#reference-view[data-active-subtab="inventory"] .reference-form-row > button {
+  flex: 0 0 auto;
+  min-height: 38px;
 }
 
 .reference-form-row select {
@@ -7340,15 +7393,57 @@ body.dark .admin-subtab.active {
   color: #a52c23;
 }
 
-/* Sales Analytics: four compact overview cards, with focused full-height views. */
+/* Sales Analytics overview cards, with focused full-height views. */
 #sales-view .sales-tab-content {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
   overflow: hidden;
+}
+
+#sales-view[data-active-subtab="overview"] .sales-tab-content {
+  grid-template-rows: repeat(2, minmax(160px, 1fr));
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-tab-content {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: auto;
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-overview-card {
+  grid-column: auto;
+  min-height: 0;
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: auto 0;
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid > div {
+  min-height: 100px;
+  align-content: center;
+  gap: 8px;
+  padding: 14px 16px;
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid span {
+  font-size: clamp(0.82rem, 1.2vw, 1rem);
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid strong {
+  font-size: clamp(1.05rem, 2vw, 1.5rem);
+}
+
+#sales-view[data-active-subtab="expenses"] .sales-expense-note {
+  font-size: 0.78rem;
 }
 
 #sales-view .sales-tab-content > * {
@@ -7435,6 +7530,202 @@ body.dark .admin-subtab.active {
   color: var(--dark-brown);
   font-size: clamp(0.9rem, 1.4vw, 1.2rem);
   overflow-wrap: anywhere;
+}
+
+#sales-view .sales-expense-overview-card {
+  grid-column: 1 / -1;
+}
+
+#sales-view .sales-expense-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: auto 0 0;
+}
+
+.sales-expense-summary-grid > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #eadfd3;
+  border-radius: 9px;
+  background: #fbf8f4;
+}
+
+.sales-expense-summary-grid span {
+  color: var(--text-muted, #756b62);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.sales-expense-summary-grid strong {
+  color: var(--dark-brown);
+  font-size: clamp(0.9rem, 1.25vw, 1.1rem);
+  overflow-wrap: anywhere;
+}
+
+#sales-view .sales-expense-note {
+  margin: 7px 0 0;
+  color: var(--text-muted, #756b62);
+  font-size: 0.66rem;
+}
+
+.sales-expense-help-button {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 7px 11px;
+  border: 1px solid #d5b89a;
+  border-radius: 9px;
+  background: #fffaf6;
+  color: #704b2e;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.sales-expense-card-actions {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sales-expense-help-button:hover {
+  background: #f3e7d9;
+}
+
+.sales-expense-help-button:focus-visible,
+.sales-expense-info-close:focus-visible,
+.sales-expense-info-footer button:focus-visible {
+  outline: 3px solid rgba(166, 124, 82, 0.45);
+  outline-offset: 2px;
+}
+
+.sales-expense-info-dialog {
+  box-sizing: border-box;
+  width: min(620px, calc(100vw - 28px));
+  max-width: 620px;
+  max-height: min(86vh, 760px);
+  max-height: min(86dvh, 760px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #d5b89a;
+  border-radius: 18px;
+  background: #fffaf6;
+  color: #3b2816;
+  box-shadow: 0 24px 70px rgba(38, 24, 12, 0.3);
+}
+
+.sales-expense-info-dialog::backdrop {
+  background: rgba(25, 18, 13, 0.58);
+  backdrop-filter: blur(3px);
+}
+
+.sales-expense-info-content {
+  max-height: min(86vh, 760px);
+  max-height: min(86dvh, 760px);
+  overflow-y: auto;
+  padding: clamp(18px, 4vw, 28px);
+}
+
+.sales-expense-info-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.sales-expense-info-eyebrow {
+  margin: 0 0 5px;
+  color: #916b49;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+}
+
+.sales-expense-info-header h2 {
+  margin: 0;
+  font-size: clamp(1.15rem, 3vw, 1.5rem);
+  line-height: 1.25;
+}
+
+.sales-expense-info-close {
+  display: grid;
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 1px solid #dfc6ae;
+  border-radius: 50%;
+  background: #fff;
+  color: #60452f;
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.sales-expense-info-content > p {
+  line-height: 1.55;
+}
+
+.sales-expense-info-items {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 18px 0 12px;
+}
+
+.sales-expense-info-items section {
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid #eadfd3;
+  border-radius: 11px;
+  background: #fff;
+}
+
+.sales-expense-info-items h3 {
+  margin: 0 0 6px;
+  color: #68472e;
+  font-size: 0.88rem;
+}
+
+.sales-expense-info-items p,
+.sales-expense-info-note {
+  margin: 0;
+  color: #65584b;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.sales-expense-info-items .sales-expense-info-total {
+  border-color: #c99a69;
+  background: #fbf1e6;
+}
+
+.sales-expense-info-note {
+  padding: 11px 13px;
+  border-left: 3px solid #b9895b;
+  border-radius: 4px 9px 9px 4px;
+  background: #f8efe6;
+}
+
+.sales-expense-info-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+.sales-expense-info-footer button {
+  min-width: 100px;
+  min-height: 42px;
 }
 
 #sales-view[data-active-subtab="charts"] .sales-tab-content {
@@ -7639,18 +7930,6 @@ body.dark .admin-subtab.active {
   font-size: 0.72rem;
   font-weight: 700;
   white-space: nowrap;
-}
-
-.transfer-kitchen-btn {
-  border: 1px solid #68a17a;
-  border-radius: 7px;
-  padding: 5px 8px;
-  background: #edf8ef;
-  color: #236239;
-  cursor: pointer;
-  font: inherit;
-  font-size: 0.72rem;
-  font-weight: 700;
 }
 
 .inventory-health-in-stock,
@@ -8015,7 +8294,8 @@ body.dark .performance-progress-track {
 
 body.dark .performance-progress strong,
 body.dark .performance-metric > strong,
-body.dark .sales-target-summary-grid strong {
+body.dark .sales-target-summary-grid strong,
+body.dark .sales-expense-summary-grid strong {
   color: #e8dccb;
 }
 
@@ -8027,6 +8307,49 @@ body.dark .reference-discount-actions-row {
 body.dark .sales-target-summary-grid > div {
   border-color: #4a3a2c;
   background: #2e2417;
+}
+
+body.dark .sales-expense-summary-grid > div {
+  border-color: #4a3a2c;
+  background: #2e2417;
+}
+
+body.dark .sales-expense-help-button,
+body.dark .sales-expense-info-dialog {
+  border-color: #6a523b;
+  background: #2b211a;
+  color: #f0e2d0;
+}
+
+body.dark .sales-expense-help-button {
+  color: #f1d5b5;
+}
+
+body.dark .sales-expense-help-button:hover {
+  background: #403125;
+}
+
+body.dark .sales-expense-info-close,
+body.dark .sales-expense-info-items section {
+  border-color: #6a523b;
+  background: #33271d;
+  color: #f0e2d0;
+}
+
+body.dark .sales-expense-info-eyebrow,
+body.dark .sales-expense-info-items h3 {
+  color: #e4b98d;
+}
+
+body.dark .sales-expense-info-items p,
+body.dark .sales-expense-info-note {
+  color: #dbc9b4;
+}
+
+body.dark .sales-expense-info-items .sales-expense-info-total,
+body.dark .sales-expense-info-note {
+  border-color: #a67c52;
+  background: #3c2d20;
 }
 
 body.dark #inventory-view .inventory-summary-content {
@@ -8092,6 +8415,52 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
 }
 
 @media (max-width: 900px) {
+  #sales-view[data-active-subtab="overview"] .sales-tab-content {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-auto-rows: minmax(230px, auto);
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding-bottom: 12px;
+  }
+
+  #sales-view[data-active-subtab="overview"] .sales-tab-content > * {
+    min-height: 230px;
+  }
+
+  #sales-view[data-active-subtab="overview"] .sales-expense-overview-card {
+    grid-column: auto;
+  }
+
+  #sales-view[data-active-subtab="charts"] .sales-tab-content {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-auto-rows: minmax(260px, auto);
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  #sales-view[data-active-subtab="charts"] .sales-tab-content > * {
+    min-height: 260px;
+  }
+
+  #sales-view .sales-expense-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-overview-card {
+    min-height: 0;
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-card-actions {
+    justify-content: flex-start;
+  }
+
+  #sales-view .sales-graph-card .card-header {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
   #reference-view .admin-subtabs {
     flex-wrap: wrap;
     overflow: visible;
@@ -8132,6 +8501,46 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
   #sales-view .sales-tab-content > *,
   #settings-view .content-wrapper > .transactions-section {
     min-height: 260px;
+  }
+
+  #sales-view[data-active-subtab="overview"] .sales-tab-content > * {
+    min-height: 260px;
+  }
+
+  #sales-view .sales-expense-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-overview-card {
+    min-height: 400px;
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-overview-card .card-header {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-card-actions {
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  #sales-view .sales-report-controls label {
+    flex: 1 1 100%;
+  }
+
+  #sales-view .sales-report-controls > button {
+    flex: 1 1 100%;
+    min-height: 42px;
+  }
+
+  .sales-expense-info-items {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #sales-view[data-active-subtab="daily"] .sales-target-report {
+    margin: 0;
+    padding: 12px;
   }
 
   #reference-view .admin-subtabs {
@@ -8198,9 +8607,61 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
     min-height: 0;
   }
 
+  #sales-view[data-active-subtab="daily"] .sales-tab-content {
+    grid-template-rows: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  #sales-view[data-active-subtab="daily"] .sales-target-report {
+    min-height: 0;
+    overflow: visible;
+  }
+
+  #sales-view[data-active-subtab="daily"] .sales-target-report .table-container {
+    flex: 0 0 auto;
+    min-height: 240px;
+    max-height: 55vh;
+    overflow: auto;
+  }
+
+  #sales-view[data-active-subtab="charts"] .sales-tab-content,
+  #sales-view[data-active-subtab="items"] .sales-tab-content {
+    grid-template-rows: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  #sales-view[data-active-subtab="charts"] .sales-tab-content > *,
+  #sales-view[data-active-subtab="items"] .sales-tab-content > * {
+    min-height: 260px;
+  }
+
 }
 
 @media (max-width: 480px) {
+  #sales-view .sales-expense-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid > div {
+    min-height: 80px;
+    gap: 4px;
+    padding: 8px;
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-overview-card {
+    min-height: 0;
+  }
+
+  #sales-view[data-active-subtab="overview"] .sales-expense-overview-card {
+    min-height: 300px;
+  }
+
   #reference-view .admin-subtab {
     flex-basis: 100%;
   }
@@ -8221,12 +8682,237 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
   }
 }
 
+@media (max-width: 360px) {
+  #sales-view[data-active-subtab="expenses"] .sales-expense-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #sales-view[data-active-subtab="expenses"] .sales-expense-overview-card {
+    min-height: 400px;
+  }
+}
+
 @media (max-width: 1100px) {
   .admin-container {
     height: 100vh;
     height: 100dvh;
     grid-template-rows: auto auto auto minmax(0, 1fr);
   }
+}
+
+/* Admin start-of-day prompt */
+.admin-daily-setup-overlay {
+  z-index: 1600;
+}
+
+.admin-daily-setup-dialog {
+  max-height: min(90vh, 780px);
+}
+
+.admin-daily-setup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.admin-daily-setup-body > .settings-hint {
+  margin: 0;
+}
+
+.daily-setup-target-section,
+.daily-setup-restock-section {
+  border: 1px solid var(--border-color, #e5d7c8);
+  border-radius: 14px;
+  padding: 16px;
+  background: var(--card-bg, #fff);
+}
+
+.daily-setup-target-section h4,
+.daily-setup-restock-section h4 {
+  margin: 0;
+  color: var(--text-color, #342518);
+  font-size: 1rem;
+}
+
+.daily-setup-target-section .settings-hint,
+.daily-setup-restock-section .settings-hint {
+  margin: 5px 0 0;
+}
+
+.daily-setup-target-controls {
+  margin-top: 14px;
+}
+
+.daily-setup-target-controls > label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-color, #342518);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.daily-setup-target-controls > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.daily-setup-target-controls input {
+  min-width: 0;
+  min-height: 42px;
+  flex: 1 1 220px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-color, #ddd);
+  border-radius: 9px;
+  background: var(--input-bg, #fff);
+  color: var(--text-color, #342518);
+}
+
+.daily-setup-section-heading {
+  margin-bottom: 12px;
+}
+
+.daily-setup-restock-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  max-height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.daily-setup-restock-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-color, #e5d7c8);
+  border-radius: 10px;
+  background: var(--input-bg, #fff);
+}
+
+.daily-setup-restock-item > div {
+  min-width: 0;
+}
+
+.daily-setup-restock-item strong {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--text-color, #342518);
+  font-size: 0.88rem;
+}
+
+.daily-setup-restock-item span {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-muted, #777);
+  font-size: 0.76rem;
+}
+
+.daily-setup-restock-item .action-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.daily-setup-restock-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--input-bg, #f8f6f3);
+  color: var(--text-muted, #777);
+  font-size: 0.85rem;
+}
+
+.daily-setup-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 26px;
+  border-top: 1px solid var(--border-color, #ebdccc);
+}
+
+.sales-expense-period-controls {
+  margin: 2px 0 8px;
+  padding: 12px;
+  border: 1px solid var(--border-color, #e5d7c8);
+  border-radius: 12px;
+  background: var(--input-bg, #f8f6f3);
+}
+
+@media (max-width: 640px) {
+  .admin-daily-setup-overlay {
+    padding: 10px;
+  }
+
+  .admin-daily-setup-dialog {
+    max-height: 94vh;
+    max-height: 94dvh;
+    border-radius: 18px;
+  }
+
+  .admin-daily-setup-body {
+    gap: 12px;
+    padding: 16px;
+  }
+
+  .daily-setup-target-section,
+  .daily-setup-restock-section {
+    padding: 12px;
+  }
+
+  .daily-setup-target-controls > div,
+  .daily-setup-footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .daily-setup-target-controls .action-btn,
+  .daily-setup-footer .action-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .daily-setup-restock-list {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: 220px;
+  }
+
+  .daily-setup-footer {
+    padding: 12px 16px;
+  }
+}
+
+body.dark .daily-setup-target-section,
+body.dark .daily-setup-restock-section,
+body.dark .daily-setup-restock-item {
+  background: var(--card-bg, #271f16);
+  border-color: var(--border-color, #4a3a2c);
+}
+
+body.dark .daily-setup-target-section h4,
+body.dark .daily-setup-restock-section h4,
+body.dark .daily-setup-restock-item strong,
+body.dark .daily-setup-target-controls > label {
+  color: var(--text-color, #e8dccb);
+}
+
+body.dark .daily-setup-target-controls input {
+  background: var(--input-bg, #201912);
+  border-color: var(--border-color, #4a3a2c);
+  color: var(--text-color, #e8dccb);
+}
+
+body.dark .daily-setup-restock-empty,
+body.dark .sales-expense-period-controls {
+  background: var(--input-bg, #201912);
+  border-color: var(--border-color, #4a3a2c);
+}
+
+body.dark .daily-setup-footer {
+  border-top-color: var(--border-color, #3d3023);
 }
 
 @media (max-width: 720px) {
@@ -8360,8 +9046,8 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
 .updates-panel .update-list {
   flex: 1 1 auto;
   min-height: 0;
-  max-height: 210px;
-  overflow-y: auto;
+  max-height: none;
+  overflow: hidden;
 }
 
 .monthly-comparison {
@@ -8496,6 +9182,10 @@ body.dark #settings-view .tax-discount-settings-grid input:not([type="checkbox"]
   #dashboard-view[data-active-subtab="overview"] .stats-row > .stat-card {
     height: auto;
     min-height: 260px;
+  }
+
+  #dashboard-view[data-active-subtab="overview"] .stats-row > .updates-panel {
+    min-height: 420px;
   }
 
   #dashboard-view > .dashboard-grid > .latest-orders-preview {

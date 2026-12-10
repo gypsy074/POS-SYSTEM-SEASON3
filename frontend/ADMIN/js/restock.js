@@ -31,12 +31,23 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
                 <div id="restockReceivingFields" hidden>
                     <div class="restock-field-grid">
                         <div>
-                            <label class="restock-field-label" for="restockGoodQty">Good quantity</label>
-                            <input type="number" class="restock-field" id="restockGoodQty" min="0" step="0.001" inputmode="decimal">
+                            <label class="restock-field-label" for="restockPurchaseUnitName">Purchase unit</label>
+                            <input type="text" class="restock-field" id="restockPurchaseUnitName" maxlength="40">
                         </div>
                         <div>
-                            <label class="restock-field-label" for="restockDefectiveQty">Defective / damaged</label>
-                            <input type="number" class="restock-field" id="restockDefectiveQty" min="0" step="0.001" inputmode="decimal">
+                            <label class="restock-field-label" for="restockPurchaseUnitSize">Contents per purchase unit</label>
+                            <input type="number" class="restock-field" id="restockPurchaseUnitSize" min="0.001" step="0.001" inputmode="decimal">
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockGoodQty">Good packages received</label>
+                            <input type="number" class="restock-field" id="restockGoodQty" min="0" max="999" step="1" inputmode="numeric">
+                        </div>
+                        <div>
+                            <label class="restock-field-label" for="restockDefectiveQty">Defective packages</label>
+                            <input type="number" class="restock-field" id="restockDefectiveQty" min="0" max="999" step="1" inputmode="numeric">
+                        </div>
+                        <div class="restock-field-wide">
+                            <small class="restock-field-help" id="restockPackageConversionHint"></small>
                         </div>
                         <div>
                             <label class="restock-field-label" for="restockSupplierName">Supplier</label>
@@ -51,9 +62,9 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
                             <input type="date" class="restock-field" id="restockExpirationDate">
                         </div>
                         <div>
-                            <label class="restock-field-label" id="restockUnitCostLabel" for="restockUnitCost">Unit cost</label>
+                            <label class="restock-field-label" id="restockUnitCostLabel" for="restockUnitCost">Price upon purchase</label>
                             <input type="number" class="restock-field" id="restockUnitCost" min="0" step="0.01" inputmode="decimal">
-                            <small class="restock-field-help" id="restockUnitCostHelp">Prefilled with the latest recorded cost. Adjust it if supplier pricing has changed.</small>
+                            <small class="restock-field-help" id="restockUnitCostHelp">Enter the purchase price for one package.</small>
                         </div>
                         <div class="restock-field-wide">
                             <label class="restock-field-label" for="restockRemarks">Remarks (optional)</label>
@@ -84,9 +95,13 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
     reasonInput.value = "";
     simpleFields.hidden = type === "inventory";
     receivingFields.hidden = type !== "inventory";
+    restockRequest = { id, type, label, item };
     if (type === "inventory") {
         document.getElementById("restockGoodQty").value = "";
         document.getElementById("restockDefectiveQty").value = "";
+        document.getElementById("restockPurchaseUnitName").value = item?.purchaseUnitName || "unit";
+        const purchaseUnitSize = Number(item?.purchaseUnitSize) > 0 ? Number(item.purchaseUnitSize) : 1;
+        document.getElementById("restockPurchaseUnitSize").value = String(purchaseUnitSize);
         document.getElementById("restockPurchaseDate").value = restockDateInputValue();
         document.getElementById("restockExpirationDate").value = "";
         document.getElementById("restockRemarks").value = "";
@@ -98,14 +113,19 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
             ? Number(latestGoodBatch.unitCost)
             : Number(item?.price);
         document.getElementById("restockUnitCost").value = Number.isFinite(originalUnitCost)
-            ? String(originalUnitCost)
-            : "";
+            ? String(Number((originalUnitCost * purchaseUnitSize).toFixed(2)))
+            : "0";
         document.getElementById("restockUnitCostLabel").textContent =
-            `Unit cost per inventory unit (${item?.unit || "pcs"})`;
+            `Unit cost (per ${item?.purchaseUnitName || "unit"})`;
+        document.getElementById("restockUnitCostHelp").textContent =
+            `Enter the purchase price for one package; cost per ${item?.unit || "pcs"} is calculated from its contents.`;
         updateRestockExpiryAvailability(item);
+        updateRestockPackageConversionHint();
+        ["restockGoodQty", "restockDefectiveQty", "restockPurchaseUnitName", "restockPurchaseUnitSize"]
+            .forEach(id => {
+                document.getElementById(id).oninput = updateRestockPackageConversionHint;
+            });
     }
-
-    restockRequest = { id, type, label, item };
 
     const overlayEl = overlay;
     const close = () => {
@@ -122,25 +142,41 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
     const submitRestock = async () => {
         const req = restockRequest;
         if (req.type === "inventory") {
-            const goodQuantity = Number(document.getElementById("restockGoodQty").value || 0);
-            const defectiveQuantity = Number(document.getElementById("restockDefectiveQty").value || 0);
-            if (![goodQuantity, defectiveQuantity].every(value => Number.isFinite(value) && value >= 0) || goodQuantity + defectiveQuantity <= 0) {
-                showToast("Enter a good or defective quantity above zero.", "warning");
+            const goodPackageQuantity = Number(document.getElementById("restockGoodQty").value || 0);
+            const defectivePackageQuantity = Number(document.getElementById("restockDefectiveQty").value || 0);
+            const purchaseUnitSize = Number(document.getElementById("restockPurchaseUnitSize").value);
+            const purchaseUnitName = document.getElementById("restockPurchaseUnitName").value.trim();
+            const purchasePriceInput = document.getElementById("restockUnitCost").value;
+            const purchasePrice = Number(purchasePriceInput);
+            if (![goodPackageQuantity, defectivePackageQuantity].every(value => Number.isInteger(value) && value >= 0 && value <= 999)
+                || goodPackageQuantity + defectivePackageQuantity <= 0) {
+                showToast("Enter a whole number of good or defective packages above zero.", "warning");
                 document.getElementById("restockGoodQty").focus();
                 return;
             }
-            const unitCostValue = document.getElementById("restockUnitCost").value;
+            if (!Number.isFinite(purchaseUnitSize) || purchaseUnitSize <= 0 || !purchaseUnitName) {
+                showToast("Enter the purchase unit and the contents in inventory units for each package.", "warning");
+                document.getElementById("restockPurchaseUnitSize").focus();
+                return;
+            }
+            if (purchasePriceInput.trim() === "" || !Number.isFinite(purchasePrice) || purchasePrice < 0) {
+                showToast("Enter a valid price upon purchase.", "warning");
+                document.getElementById("restockUnitCost").focus();
+                return;
+            }
             const receiving = {
-                goodQuantity,
-                defectiveQuantity,
+                goodPackageQuantity,
+                defectivePackageQuantity,
+                purchaseUnitName,
+                purchaseUnitSize,
+                purchasePrice,
                 purchaseDate: document.getElementById("restockPurchaseDate").value,
                 expirationDate: document.getElementById("restockExpirationDate").value,
-                unitCost: unitCostValue === "" ? undefined : Number(unitCostValue),
                 supplierName: document.getElementById("restockSupplierName").value.trim(),
                 remarks: document.getElementById("restockRemarks").value.trim()
             };
             close();
-            await doRestock({ id: req.id, type: req.type, label: req.label, receiving });
+            await doRestock({ id: req.id, type: req.type, label: req.label, item: req.item, receiving });
             return;
         }
         const quantity = Number(qtyInput.value);
@@ -170,7 +206,22 @@ function updateRestockExpiryAvailability(item) {
     if (nonPerishable) expiry.value = "";
 }
 
-async function doRestock({ id, type, label, quantity, reason, receiving }) {
+function updateRestockPackageConversionHint() {
+    const hint = document.getElementById("restockPackageConversionHint");
+    if (!hint) return;
+    const packageName = document.getElementById("restockPurchaseUnitName")?.value.trim() || "unit";
+    const packageSize = Number(document.getElementById("restockPurchaseUnitSize")?.value);
+    const goodCount = Number(document.getElementById("restockGoodQty")?.value || 0);
+    const defectiveCount = Number(document.getElementById("restockDefectiveQty")?.value || 0);
+    const unit = restockRequest?.item?.unit || "pcs";
+    if (!Number.isFinite(packageSize) || packageSize <= 0) {
+        hint.textContent = `Enter the amount of ${unit} contained in one ${packageName}.`;
+        return;
+    }
+    hint.textContent = `1 ${packageName} = ${packageSize} ${unit}. Good stock: ${goodCount * packageSize} ${unit}; defective: ${defectiveCount * packageSize} ${unit}.`;
+}
+
+async function doRestock({ id, type, label, item, quantity, reason, receiving }) {
     const endpoint = type === "inventory"
         ? `/api/inventory/${id}/restock`
         : `/api/products/${id}/restock`;
@@ -188,11 +239,22 @@ async function doRestock({ id, type, label, quantity, reason, receiving }) {
         }
 
         showToast(type === "inventory"
-            ? `Restocked "${label}": ${receiving.goodQuantity} good, ${receiving.defectiveQuantity} defective.`
+            ? `Restocked "${label}": ${receiving.goodPackageQuantity} ${receiving.purchaseUnitName} (${receiving.goodPackageQuantity * receiving.purchaseUnitSize} ${item?.unit || "units"}) good, ${receiving.defectivePackageQuantity} ${receiving.purchaseUnitName} (${receiving.defectivePackageQuantity * receiving.purchaseUnitSize} ${item?.unit || "units"}) defective.`
             : `Restocked "${label}" +${quantity}.`);
-        if (typeof loadLiveInventoryData === "function") loadLiveInventoryData();
-        if (typeof loadLiveMenuData === "function") loadLiveMenuData();
-        if (typeof loadInsights === "function") loadInsights();
+        const refreshTasks = [];
+        let inventoryRefresh;
+        if (typeof loadLiveInventoryData === "function") {
+            inventoryRefresh = loadLiveInventoryData();
+            refreshTasks.push(inventoryRefresh);
+        }
+        if (typeof loadLiveMenuData === "function") refreshTasks.push(loadLiveMenuData());
+        if (typeof loadInsights === "function") refreshTasks.push(loadInsights());
+        const refreshResults = await Promise.allSettled(refreshTasks);
+        const inventoryRefreshResult = inventoryRefresh ? refreshResults[0] : null;
+        if (inventoryRefreshResult?.status === "rejected" || inventoryRefreshResult?.value === false) {
+            showToast("Restock was saved, but the inventory list could not be refreshed.", "warning");
+        }
+        if (typeof renderAdminDailyRestockList === "function") renderAdminDailyRestockList();
         if (typeof renderNotifications === "function") renderNotifications();
     } catch (err) {
         console.error("❌ Restock pipeline error:", err);

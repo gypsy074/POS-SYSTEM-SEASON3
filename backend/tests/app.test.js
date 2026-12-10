@@ -93,6 +93,19 @@ describe('Notification stream', () => {
         expect(cashierState.body).not.toContain('low-stock:supply-1');
     });
 
+    test('concurrent reads of the same notification are idempotent', async () => {
+        const responses = await Promise.all(Array.from({ length: 8 }, () => request(app)
+            .post('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ keys: ['concurrent-notification-key'] })));
+
+        expect(responses.map(response => response.status)).toEqual(Array(8).fill(200));
+        const state = await request(app)
+            .get('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(state.body.filter(key => key === 'concurrent-notification-key')).toHaveLength(1);
+    });
+
     test('rejects malformed notification read state', async () => {
         const response = await request(app)
             .post('/api/notifications/read-state')
@@ -1121,31 +1134,6 @@ describe('Inventory batches and receiving', () => {
         expect(response.body.error).toMatch(/whole number from 1 to 999/);
     });
 
-    test('kitchen transfers reject fractional units', async () => {
-        const supply = await createSupply('TestWholeNumberTransfer');
-        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2099-12-31', unitCost: 1 });
-        const response = await request(app)
-            .post(`/api/inventory/${supply._id}/transfer-to-kitchen`)
-            .set('Authorization', `Bearer ${adminToken}`)
-            .send({ quantity: 1.5 });
-        expect(response.status).toBe(400);
-        expect(response.body.error).toMatch(/whole number from 1 to 999/);
-    });
-
-    test('kitchen transfers update both stock locations', async () => {
-        const supply = await createSupply('TestKitchenTransfer');
-        await receiveSupply(supply._id, { goodQuantity: 2, expirationDate: '2099-12-31', unitCost: 1 });
-
-        const response = await request(app)
-            .post(`/api/inventory/${supply._id}/transfer-to-kitchen`)
-            .set('Authorization', `Bearer ${adminToken}`)
-            .send({ quantity: 1 });
-
-        expect(response.status).toBe(200);
-        expect(response.body.stock).toBe(1);
-        expect(response.body.kitchenStock).toBe(1);
-    });
-
     async function createSupply(name, stock = 0, menuProductIds = []) {
         const response = await request(app)
             .post('/api/inventory')
@@ -1219,6 +1207,62 @@ describe('Inventory batches and receiving', () => {
         expect(tracked.body.batch.unitCost).toBe(11.5);
     });
 
+    test('inventory creation converts package quantities and purchase price to inventory units', async () => {
+        const created = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestStrawberrySyrup',
+                category: 'Test Supplies',
+                unit: 'mL',
+                purchaseUnitName: 'bottle',
+                purchaseUnitSize: 1000,
+                openingPackageQuantity: 2,
+                purchasePrice: 200,
+                maxStock: 3000,
+                lowStockThreshold: 100,
+                unitsPerSale: 1
+            });
+
+        expect(created.status).toBe(201);
+        expect(created.body.stock).toBe(2000);
+        expect(created.body.price).toBe(0.2);
+        expect(created.body.purchaseUnitName).toBe('bottle');
+        expect(created.body.purchaseUnitSize).toBe(1000);
+        expect(created.body.batch.initialQuantity).toBe(2000);
+        expect(created.body.batch.unitCost).toBe(0.2);
+    });
+
+    test('package restocking converts good and defective package counts', async () => {
+        const supply = await createSupply('TestPackageRestock');
+        const fractional = await receiveSupply(supply._id, {
+            goodPackageQuantity: 1.5,
+            purchaseUnitName: 'bottle',
+            purchaseUnitSize: 1000,
+            purchasePrice: 200
+        });
+        expect(fractional.status).toBe(400);
+
+        const received = await receiveSupply(supply._id, {
+            goodPackageQuantity: 2,
+            defectivePackageQuantity: 1,
+            purchaseUnitName: 'bottle',
+            purchaseUnitSize: 1000,
+            purchasePrice: 200,
+            expirationDate: '2099-12-31'
+        });
+
+        expect(received.status).toBe(200);
+        expect(received.body.stock).toBe(2000);
+        expect(received.body.price).toBe(0.2);
+        expect(received.body.purchaseUnitName).toBe('bottle');
+        expect(received.body.purchaseUnitSize).toBe(1000);
+        expect(received.body.batch.initialQuantity).toBe(2000);
+        expect(received.body.batch.unitCost).toBe(0.2);
+        expect(received.body.defective.initialQuantity).toBe(1000);
+        expect(received.body.defective.unitCost).toBe(0.2);
+    });
+
     test('orders consume the batch with the earliest expiration first', async () => {
         const product = await createProduct('TestBatchCoffee', 100, 10);
         const supply = await createSupply('TestBatchBeans', 0, [product._id]);
@@ -1239,34 +1283,24 @@ describe('Inventory batches and receiving', () => {
         expect(savedSupply.batches.map(batch => batch.remainingQuantity)).toEqual([0, 3]);
     });
 
-    test('orders consume Kitchen Stock first and void restores each stock location', async () => {
+    test('orders consume linked inventory stock and void restores the exact batch deduction', async () => {
         const product = await createProduct('TestKitchenFirst', 50, 10);
-        const supplyResponse = await request(app)
-            .post('/api/inventory')
-            .set('Authorization', `Bearer ${adminToken}`)
-            .send({
-                productName: 'TestKitchenSupply',
-                category: 'Test Supplies',
-                price: 10,
-                stock: 2,
-                kitchenStock: 2,
-                menuProductIds: [product._id]
-            });
-        expect(supplyResponse.status).toBe(201);
-        const supplyId = supplyResponse.body._id;
+        const supply = await createSupply('TestLinkedInventorySupply', 4, [product._id]);
 
         const order = await request(app)
             .post('/api/orders')
             .set('Authorization', `Bearer ${cashierToken}`)
-            .send({ items: [{ name: product.name, quantity: 3, price: product.price }] });
+            .send({ items: [{ productId: product._id, name: product.name, quantity: 3, price: product.price }] });
         expect(order.status).toBe(201);
+        expect(order.body.stockUsage[0].batchDeductions).toHaveLength(1);
+        expect(order.body.stockUsage[0].batchDeductions[0].quantity).toBe(3);
+        expect(order.body.stockUsage[0]).not.toHaveProperty('kitchenQuantity');
 
         const afterSale = await request(app)
             .get('/api/inventory')
             .set('Authorization', `Bearer ${adminToken}`);
-        const depleted = afterSale.body.find(item => item._id === supplyId);
+        const depleted = afterSale.body.find(item => item._id === supply._id);
         expect(depleted.stock).toBe(1);
-        expect(depleted.kitchenStock).toBe(0);
 
         const voided = await request(app)
             .patch(`/api/orders/${order.body._id}/void`)
@@ -1280,9 +1314,53 @@ describe('Inventory batches and receiving', () => {
         const afterVoid = await request(app)
             .get('/api/inventory')
             .set('Authorization', `Bearer ${adminToken}`);
-        const restored = afterVoid.body.find(item => item._id === supplyId);
-        expect(restored.stock).toBe(2);
-        expect(restored.kitchenStock).toBe(2);
+        const restored = afterVoid.body.find(item => item._id === supply._id);
+        expect(restored.stock).toBe(4);
+        expect(restored.batches[0].remainingQuantity).toBe(4);
+    });
+
+    test('legacy kitchen stock migrates into a usable main inventory batch', async () => {
+        const id = new mongoose.Types.ObjectId();
+        await mongoose.connection.db.collection('inventoryitems').insertOne({
+            _id: id,
+            productName: 'TestLegacyKitchenStock',
+            category: 'Test Supplies',
+            unit: 'pcs',
+            price: 10,
+            stock: 2,
+            kitchenStock: 3,
+            fallbackToInventory: false,
+            maxStock: 5,
+            itemType: 'Perishable',
+            rotationRule: 'FEFO',
+            storageLocation: 'Main Storage',
+            minStock: 1,
+            status: 'Available',
+            menuProductIds: [],
+            lowStockThreshold: 1,
+            reorderThreshold: 1,
+            unitsPerSale: 1,
+            date: '12/11/2026'
+        });
+
+        await app._inventory.migrateLegacyInventoryData();
+
+        const saved = await mongoose.connection.db.collection('inventoryitems').findOne({ _id: id });
+        const batches = await mongoose.connection.db.collection('inventorybatches')
+            .find({ itemId: String(id) }).toArray();
+        expect(saved.stock).toBe(5);
+        expect(saved).not.toHaveProperty('kitchenStock');
+        expect(saved).not.toHaveProperty('fallbackToInventory');
+        expect(batches.reduce((total, batch) => total + batch.remainingQuantity, 0)).toBe(5);
+    });
+
+    test('kitchen transfer endpoint is no longer available', async () => {
+        const supply = await createSupply('TestRemovedTransferEndpoint');
+        const response = await request(app)
+            .post(`/api/inventory/${supply._id}/transfer-to-kitchen`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 1 });
+        expect(response.status).toBe(404);
     });
 
     test('expired batches are not available to POS orders', async () => {
@@ -2093,6 +2171,74 @@ describe('Sales targets and daily report', () => {
         });
     });
 
+    test('reports order COGS plus waste and keeps inventory receipts separate', async () => {
+        const reportDate = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Manila',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+        }).format(new Date());
+        const baselineResponse = await request(app)
+            .get(`/api/sales-report?from=${reportDate}&to=${reportDate}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(baselineResponse.status).toBe(200);
+        const baseline = baselineResponse.body[0];
+        const product = await createProduct('ExpenseReportMenuItem', 100, 10, 'Report Test');
+        const supplyResponse = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'ExpenseReportIngredient',
+                category: 'Test Supplies',
+                price: 20,
+                stock: 0,
+                menuProductIds: [product._id],
+                unitsPerSale: 1
+            });
+        expect(supplyResponse.status).toBe(201);
+        const supply = supplyResponse.body;
+        const received = await request(app)
+            .post(`/api/inventory/${supply._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                goodQuantity: 4,
+                defectiveQuantity: 1,
+                purchaseDate: `${reportDate}T12:00:00+08:00`,
+                expirationDate: '2099-12-31',
+                unitCost: 5
+            });
+        expect(received.status).toBe(200);
+        expect(received.body.batch.origin).toBe('Receipt');
+        expect(received.body.defective.origin).toBe('Receipt');
+
+        const order = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                date: `${reportDate}T12:00:00+08:00`,
+                items: [{ productId: product._id, name: product.name, quantity: 2, price: product.price }]
+            });
+        expect(order.status).toBe(201);
+        expect(order.body.stockUsage[0].batchDeductions[0].unitCost).toBe(5);
+
+        const waste = await request(app)
+            .post(`/api/inventory/${supply._id}/loss`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 1, classification: 'Spoiled / Contaminated', stageDetected: 'In Storage' });
+        expect(waste.status).toBe(201);
+
+        const report = await request(app)
+            .get(`/api/sales-report?from=${reportDate}&to=${reportDate}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(report.status).toBe(200);
+        const row = report.body[0];
+        expect(row.orderCogs - baseline.orderCogs).toBe(10);
+        expect(row.wastedFoodCost - baseline.wastedFoodCost).toBe(5);
+        expect(row.totalExpenses - baseline.totalExpenses).toBe(15);
+        expect(row.inventoryPurchases - baseline.inventoryPurchases).toBe(25);
+        expect(row.uncostedCompletedOrders).toBe(baseline.uncostedCompletedOrders);
+    });
+
     test('only admins may save targets and invalid dates are rejected', async () => {
         const forbidden = await request(app)
             .put('/api/sales-targets')
@@ -2158,10 +2304,47 @@ describe('Admin reference and dashboard APIs', () => {
             expect(response.headers['content-type']).toMatch(/application\/json/);
             expect(Array.isArray(response.body)).toBe(true);
         }
-        expect(units.body).toEqual(['g', 'mL', 'pcs', 'packs']);
+        expect(units.body).toEqual(expect.arrayContaining(['g', 'mL', 'pcs', 'packs']));
         expect(insights.status).toBe(200);
         expect(insights.headers['content-type']).toMatch(/application\/json/);
         expect(insights.body).toEqual(expect.any(Object));
+    });
+
+    test('custom inventory units can be added and used by supplies', async () => {
+        const createdUnit = await request(app)
+            .post('/api/reference/units')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ name: 'pump' });
+        expect(createdUnit.status).toBe(201);
+        expect(createdUnit.body.name).toBe('pump');
+
+        const duplicateUnit = await request(app)
+            .post('/api/reference/units')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ name: 'PUMP' });
+        expect(duplicateUnit.status).toBe(409);
+
+        const units = await request(app)
+            .get('/api/reference/units')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(units.status).toBe(200);
+        expect(units.body).toContain('pump');
+
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestPumpUnitSupply',
+                category: 'Test Supplies',
+                unit: 'pump',
+                price: 12,
+                stock: 0,
+                maxStock: 10,
+                lowStockThreshold: 0,
+                unitsPerSale: 0
+            });
+        expect(supply.status).toBe(201);
+        expect(supply.body.unit).toBe('pump');
     });
 });
 

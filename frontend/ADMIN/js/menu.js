@@ -64,7 +64,7 @@ function getMenuStockStatus(product, inventory = null) {
     });
     if (linkedSupplies.length && typeof computeMenuStockStatus === "function") {
         const supplyStatuses = linkedSupplies.map(item => {
-            const usableSupply = Number(item.stock || 0) + Number(item.kitchenStock || 0);
+            const usableSupply = Number(item.stock || 0);
             const threshold = Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? 0);
             const storedMax = Number(item.maxStock);
             const maxStock = Number.isFinite(storedMax) && storedMax > 0
@@ -72,7 +72,6 @@ function getMenuStockStatus(product, inventory = null) {
                 : Math.max(usableSupply, threshold * 4, 1);
             return computeMenuStockStatus(
                 item.stock,
-                item.kitchenStock,
                 maxStock,
                 item.unitsPerSale,
                 threshold

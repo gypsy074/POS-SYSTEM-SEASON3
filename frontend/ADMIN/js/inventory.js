@@ -14,8 +14,8 @@ let inventoryPage = 1;
 let pendingInventoryNotificationId = "";
 let inventoryAuditOnly = false;
 
-function computeMenuStockStatus(mainStock, kitchenStock, maxStock, unitsPerSale, lowStockThreshold) {
-    const usableSupply = Number(mainStock || 0) + Number(kitchenStock || 0);
+function computeMenuStockStatus(mainStock, maxStock, unitsPerSale, lowStockThreshold) {
+    const usableSupply = Number(mainStock || 0);
     const requestedPerSale = Number(unitsPerSale || 1);
     const perSale = Number(unitsPerSale) === 0
         ? 1
@@ -44,10 +44,40 @@ function inventoryDateInputValue(date = new Date()) {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function updateInventoryUnitCostHint() {
-    const unit = document.getElementById("invUnit")?.value || "pcs";
-    const hint = document.getElementById("invPriceUnitHint");
-    if (hint) hint.textContent = `Price per inventory unit (${unit})`;
+function inventoryQuantityText(value) {
+    return Number(value || 0).toLocaleString("en-US", { maximumFractionDigits: 3 });
+}
+
+function updateInventoryPurchaseUnitHints() {
+    const inventoryUnit = document.getElementById("invUnit")?.value || "pcs";
+    const purchaseUnit = document.getElementById("invPurchaseUnitName")?.value.trim() || "unit";
+    const purchaseUnitSize = Number(document.getElementById("invPurchaseUnitSize")?.value);
+    const conversion = Number.isFinite(purchaseUnitSize) && purchaseUnitSize > 0
+        ? `1 ${purchaseUnit} = ${inventoryQuantityText(purchaseUnitSize)} ${inventoryUnit}`
+        : `Enter the ${inventoryUnit} amount in one ${purchaseUnit}`;
+    const priceHint = document.getElementById("invPriceUnitHint");
+    const sizeHint = document.getElementById("invPurchaseUnitSizeHint");
+    if (priceHint) priceHint.textContent = `Price paid for one ${purchaseUnit}`;
+    if (sizeHint) sizeHint.textContent = conversion;
+}
+
+function updateInventoryOpeningStockPreview() {
+    const purchaseUnit = document.getElementById("invPurchaseUnitName")?.value.trim() || "unit";
+    const purchaseUnitSize = Number(document.getElementById("invPurchaseUnitSize")?.value);
+    const openingQuantity = Number(document.getElementById("invOpeningPackageQuantity")?.value || 0);
+    const inventoryUnit = document.getElementById("invUnit")?.value || "pcs";
+    const preview = document.getElementById("invOpeningStockPreview");
+    if (!preview) return;
+    if (!Number.isFinite(purchaseUnitSize) || purchaseUnitSize <= 0 || !Number.isFinite(openingQuantity)) {
+        preview.textContent = "Enter a valid purchase quantity and package size to calculate opening stock.";
+        return;
+    }
+    const openingStock = openingQuantity * purchaseUnitSize;
+    preview.textContent = `Opening stock: ${inventoryQuantityText(openingQuantity)} ${purchaseUnit} × ${inventoryQuantityText(purchaseUnitSize)} ${inventoryUnit} = ${inventoryQuantityText(openingStock)} ${inventoryUnit}.`;
+    const maxInput = document.getElementById("invStock");
+    if (!selectedInventoryId && openingStock > Number(maxInput?.value || 0) && maxInput) {
+        maxInput.value = String(openingStock);
+    }
 }
 
 function resetInventoryFilters() {
@@ -105,12 +135,6 @@ function setupInventoryTableSelection() {
             linkedToggle.textContent = expanded ? "Show less" : `+${linkedToggle.dataset.linkedMore} more`;
             return;
         }
-        const transferButton = event.target.closest("[data-transfer-kitchen-id]");
-        if (transferButton) {
-            event.stopPropagation();
-            transferInventoryToKitchen(transferButton.dataset.transferKitchenId);
-            return;
-        }
         const lossButton = event.target.closest(".loss-btn");
         if (lossButton) {
             event.stopPropagation();
@@ -139,9 +163,31 @@ function setupInventoryActionButtons() {
     if (updateInvBtn) updateInvBtn.addEventListener("click", updateInventoryItem);
     if (removeInvBtn) removeInvBtn.addEventListener("click", deleteInventoryItem);
     if (clearInvBtn) clearInvBtn.addEventListener("click", clearInventoryForm);
+    if (typeof loadReferenceUnits === "function") {
+        loadReferenceUnits().catch(err => {
+            console.error("Inventory unit references could not be loaded:", err);
+            showToast(`Could not load inventory units: ${err.message}`, "error");
+        });
+    }
     const unitSelect = document.getElementById("invUnit");
-    if (unitSelect) unitSelect.addEventListener("change", updateInventoryUnitCostHint);
-    updateInventoryUnitCostHint();
+    const purchaseUnitName = document.getElementById("invPurchaseUnitName");
+    const purchaseUnitSize = document.getElementById("invPurchaseUnitSize");
+    const openingQuantity = document.getElementById("invOpeningPackageQuantity");
+    unitSelect?.addEventListener("change", () => {
+        updateInventoryPurchaseUnitHints();
+        updateInventoryOpeningStockPreview();
+    });
+    purchaseUnitName?.addEventListener("input", () => {
+        updateInventoryPurchaseUnitHints();
+        updateInventoryOpeningStockPreview();
+    });
+    purchaseUnitSize?.addEventListener("input", () => {
+        updateInventoryPurchaseUnitHints();
+        updateInventoryOpeningStockPreview();
+    });
+    openingQuantity?.addEventListener("input", updateInventoryOpeningStockPreview);
+    updateInventoryPurchaseUnitHints();
+    updateInventoryOpeningStockPreview();
     const itemTypeInput = document.getElementById("invItemType");
     if (itemTypeInput) itemTypeInput.addEventListener("change", updateInventoryRotationRule);
     updateInventoryRotationRule();
@@ -616,11 +662,15 @@ function selectInventoryRow(item) {
     const categoryInput = document.getElementById("invCategory");
     const priceInput = document.getElementById("invPrice");
     const stockInput = document.getElementById("invStock");
+    const purchaseUnitNameInput = document.getElementById("invPurchaseUnitName");
+    const purchaseUnitSizeInput = document.getElementById("invPurchaseUnitSize");
+    const openingQuantityInput = document.getElementById("invOpeningPackageQuantity");
+    const openingQuantityGroup = document.getElementById("invOpeningQuantityGroup");
+    const openingStockPreview = document.getElementById("invOpeningStockPreview");
     const thresholdInput = document.getElementById("invThreshold");
     const unitsInput = document.getElementById("invUnitsPerSale");
     const unitSelect = document.getElementById("invUnit");
     const statusInput = document.getElementById("invStatus");
-    const fallbackToggle = document.getElementById("invFallbackToInventory");
     const itemTypeInput = document.getElementById("invItemType");
     const storageLocationInput = document.getElementById("invStorageLocation");
     const supplierInput = document.getElementById("invSupplierName");
@@ -640,23 +690,40 @@ function selectInventoryRow(item) {
 
     if (nameInput) nameInput.value = item.productName || "";
     if (categoryInput) categoryInput.value = item.category || "";
-    if (priceInput) priceInput.value = item.price ?? "";
     if (stockInput) stockInput.value = getInventoryMaxStock(
         item,
-        Number(item.stock || 0) + Number(item.kitchenStock || 0)
+        Number(item.stock || 0)
     );
+    if (purchaseUnitNameInput) purchaseUnitNameInput.value = item.purchaseUnitName || "unit";
+    if (purchaseUnitSizeInput) purchaseUnitSizeInput.value = String(Number(item.purchaseUnitSize) > 0 ? item.purchaseUnitSize : 1);
+    if (openingQuantityInput) {
+        openingQuantityInput.value = "";
+        openingQuantityInput.disabled = true;
+    }
+    if (openingQuantityGroup) openingQuantityGroup.hidden = true;
+    if (openingStockPreview) openingStockPreview.hidden = true;
     if (thresholdInput) thresholdInput.value = item.lowStockThreshold ?? "";
     if (unitsInput) unitsInput.value = item.unitsPerSale ?? "";
-    if (unitSelect) unitSelect.value = item.unit || "pcs";
-    updateInventoryUnitCostHint();
+    if (unitSelect) {
+        const unit = item.unit || "pcs";
+        if (![...unitSelect.options].some(option => option.value === unit)) {
+            unitSelect.add(new Option(unit, unit));
+        }
+        unitSelect.value = unit;
+    }
+    updateInventoryPurchaseUnitHints();
     if (statusInput) statusInput.value = item.status || "Available";
-    if (fallbackToggle) fallbackToggle.checked = item.fallbackToInventory !== false;
     if (itemTypeInput) itemTypeInput.value = item.itemType || "Perishable";
     if (storageLocationInput) storageLocationInput.value = item.storageLocation || "Main Storage";
     if (supplierInput) supplierInput.value = item.supplierName || "";
     const latestBatch = [...(item.batches || [])]
         .filter(batch => batch.classification === "Good / Usable Stock")
         .sort((a, b) => new Date(b.purchaseDate || 0) - new Date(a.purchaseDate || 0))[0];
+    const packageSize = Number(item.purchaseUnitSize) > 0 ? Number(item.purchaseUnitSize) : 1;
+    const latestUnitCost = latestBatch && Number.isFinite(Number(latestBatch.unitCost))
+        ? Number(latestBatch.unitCost)
+        : Number(item.price || 0);
+    if (priceInput) priceInput.value = String(Number((latestUnitCost * packageSize).toFixed(2)));
     if (batchNumberInput) batchNumberInput.value = latestBatch?.batchNumber || "";
     if (dateReceivedInput) dateReceivedInput.value = latestBatch?.purchaseDate
         ? new Date(latestBatch.purchaseDate).toISOString().slice(0, 10)
@@ -683,11 +750,15 @@ function clearInventoryForm() {
     const categoryInput = document.getElementById("invCategory");
     const priceInput = document.getElementById("invPrice");
     const stockInput = document.getElementById("invStock");
+    const purchaseUnitNameInput = document.getElementById("invPurchaseUnitName");
+    const purchaseUnitSizeInput = document.getElementById("invPurchaseUnitSize");
+    const openingQuantityInput = document.getElementById("invOpeningPackageQuantity");
+    const openingQuantityGroup = document.getElementById("invOpeningQuantityGroup");
+    const openingStockPreview = document.getElementById("invOpeningStockPreview");
     const thresholdInput = document.getElementById("invThreshold");
     const unitsInput = document.getElementById("invUnitsPerSale");
     const unitSelect = document.getElementById("invUnit");
     const statusInput = document.getElementById("invStatus");
-    const fallbackToggle = document.getElementById("invFallbackToInventory");
     const itemTypeInput = document.getElementById("invItemType");
     const storageLocationInput = document.getElementById("invStorageLocation");
     const supplierInput = document.getElementById("invSupplierName");
@@ -701,12 +772,20 @@ function clearInventoryForm() {
     if (categoryInput) categoryInput.value = "";
     if (priceInput) priceInput.value = "";
     if (stockInput) stockInput.value = "50";
+    if (purchaseUnitNameInput) purchaseUnitNameInput.value = "unit";
+    if (purchaseUnitSizeInput) purchaseUnitSizeInput.value = "1";
+    if (openingQuantityInput) {
+        openingQuantityInput.value = "0";
+        openingQuantityInput.disabled = false;
+    }
+    if (openingQuantityGroup) openingQuantityGroup.hidden = false;
+    if (openingStockPreview) openingStockPreview.hidden = false;
     if (thresholdInput) thresholdInput.value = "10";
     if (unitsInput) unitsInput.value = "1";
     if (unitSelect) unitSelect.value = "pcs";
-    updateInventoryUnitCostHint();
+    updateInventoryPurchaseUnitHints();
+    updateInventoryOpeningStockPreview();
     if (statusInput) statusInput.value = "Available";
-    if (fallbackToggle) fallbackToggle.checked = true;
     if (itemTypeInput) itemTypeInput.value = "Perishable";
     if (storageLocationInput) storageLocationInput.value = "Main Storage";
     if (supplierInput) supplierInput.value = "";
@@ -731,11 +810,13 @@ function getInventoryPayload() {
     const categoryInput = document.getElementById("invCategory");
     const priceInput = document.getElementById("invPrice");
     const stockInput = document.getElementById("invStock");
+    const purchaseUnitNameInput = document.getElementById("invPurchaseUnitName");
+    const purchaseUnitSizeInput = document.getElementById("invPurchaseUnitSize");
+    const openingQuantityInput = document.getElementById("invOpeningPackageQuantity");
     const thresholdInput = document.getElementById("invThreshold");
     const unitsInput = document.getElementById("invUnitsPerSale");
     const unitSelect = document.getElementById("invUnit");
     const statusInput = document.getElementById("invStatus");
-    const fallbackToggle = document.getElementById("invFallbackToInventory");
     const itemTypeInput = document.getElementById("invItemType");
     const storageLocationInput = document.getElementById("invStorageLocation");
     const supplierInput = document.getElementById("invSupplierName");
@@ -747,14 +828,30 @@ function getInventoryPayload() {
     const menuProductIds = getLinkedProductIds();
     const productName = nameInput ? nameInput.value.trim() : "";
     const category = categoryInput ? categoryInput.value.trim() : "";
-    const price = priceInput ? Number(priceInput.value) : NaN;
+    const purchasePrice = priceInput && priceInput.value.trim() !== "" ? Number(priceInput.value) : NaN;
+    const purchaseUnitName = purchaseUnitNameInput?.value.trim() || "unit";
+    const purchaseUnitSize = purchaseUnitSizeInput ? Number(purchaseUnitSizeInput.value) : NaN;
+    const openingPackageQuantity = openingQuantityInput ? Number(openingQuantityInput.value) : NaN;
+    const price = purchasePrice / purchaseUnitSize;
     const maxStock = stockInput ? Number(stockInput.value) : NaN;
     const lowStockThreshold = thresholdInput ? Number(thresholdInput.value) : NaN;
     const unitsPerSale = unitsInput && unitsInput.value !== "" ? Number(unitsInput.value) : 1;
     const status = statusInput ? statusInput.value : "Available";
 
-    if (!productName || !Number.isFinite(price) || !Number.isFinite(maxStock) || !Number.isFinite(lowStockThreshold)) {
-        showToast("Please complete the inventory name, price, Main Stock Max, and Low Stock Min.", "warning");
+    if (!productName || !Number.isFinite(purchasePrice) || purchasePrice < 0
+        || !Number.isFinite(purchaseUnitSize) || purchaseUnitSize <= 0
+        || !Number.isFinite(price) || !Number.isFinite(maxStock) || !Number.isFinite(lowStockThreshold)) {
+        showToast("Enter the item name, package size, purchase price, Main Stock Max, and Low Stock Min.", "warning");
+        return null;
+    }
+    if (!selectedInventoryId && (!Number.isInteger(openingPackageQuantity) || openingPackageQuantity < 0 || openingPackageQuantity > 999)) {
+        showToast("Opening quantity must be a whole number of packages from 0 to 999.", "warning");
+        openingQuantityInput?.focus();
+        return null;
+    }
+    if (!selectedInventoryId && openingPackageQuantity * purchaseUnitSize > maxStock) {
+        showToast("Main Inventory Stock (Max) must be at least the converted opening stock.", "warning");
+        stockInput?.focus();
         return null;
     }
     if (maxStock <= lowStockThreshold) {
@@ -773,12 +870,16 @@ function getInventoryPayload() {
         return null;
     }
     const currentItem = (allInventory || []).find(item => String(item._id) === String(selectedInventoryId));
-    const mainStock = currentItem ? Math.max(0, Number(currentItem.stock) || 0) : maxStock;
+    const mainStock = currentItem
+        ? Math.max(0, Number(currentItem.stock) || 0)
+        : openingPackageQuantity * purchaseUnitSize;
 
     const payload = {
         productName,
         category,
-        price,
+        purchasePrice,
+        purchaseUnitName,
+        purchaseUnitSize,
         stock: mainStock,
         maxStock,
         status,
@@ -794,10 +895,10 @@ function getInventoryPayload() {
         lowStockThreshold: Number.isFinite(lowStockThreshold) ? Math.max(0, lowStockThreshold) : 10,
         reorderThreshold: Number.isFinite(lowStockThreshold) ? Math.max(0, lowStockThreshold) : 10,
         unitsPerSale: Number.isFinite(unitsPerSale) ? Math.max(0, unitsPerSale) : 1,
-        fallbackToInventory: fallbackToggle?.checked !== false,
         date: new Date().toLocaleDateString(),
         menuProductIds: menuProductIds
     };
+    if (!selectedInventoryId) payload.openingPackageQuantity = openingPackageQuantity;
     if (menuProductIds.length) payload.menuProductId = menuProductIds[0];
     return payload;
 }
@@ -901,79 +1002,6 @@ async function updateInventoryItem() {
     }
 }
 
-async function transferInventoryToKitchen(inventoryId) {
-    const item = (allInventory || []).find(entry => String(entry._id) === String(inventoryId));
-    if (!item) return;
-    document.getElementById("transferKitchenOverlay")?.remove();
-    const overlay = document.createElement("div");
-    overlay.id = "transferKitchenOverlay";
-    overlay.className = "confirm-modal-overlay restock-modal-overlay open";
-    overlay.innerHTML = `
-        <section class="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="transferKitchenTitle">
-            <h3 class="confirm-modal-title" id="transferKitchenTitle">Transfer to Kitchen</h3>
-            <p class="confirm-modal-message">${escapeHtml(item.productName)} · ${escapeHtml(item.unit || "pcs")}</p>
-            <label class="restock-field-label" for="transferKitchenQuantity">Whole units to transfer</label>
-            <input type="number" class="restock-field" id="transferKitchenQuantity" min="1" max="999" step="1" value="1" inputmode="numeric">
-            <div class="confirm-modal-actions">
-                <button type="button" class="confirm-btn confirm-btn-cancel" data-transfer-cancel>Cancel</button>
-                <button type="button" class="confirm-btn confirm-btn-primary" data-transfer-submit>Transfer</button>
-            </div>
-        </section>`;
-    document.body.appendChild(overlay);
-    const quantityInput = overlay.querySelector("#transferKitchenQuantity");
-    const close = () => {
-        overlay.remove();
-        document.removeEventListener("keydown", handleKey);
-    };
-    const handleKey = event => {
-        if (event.key === "Escape") close();
-        if (event.key === "Enter") {
-            event.preventDefault();
-            void submitTransfer();
-        }
-    };
-    const submitTransfer = async () => {
-        const quantity = Number(quantityInput.value);
-        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
-            showToast("Enter a whole-number quantity from 1 to 999.", "warning");
-            quantityInput.focus();
-            return;
-        }
-        const button = overlay.querySelector("[data-transfer-submit]");
-        button.disabled = true;
-        try {
-            const response = await apiFetch(`/api/inventory/${encodeURIComponent(inventoryId)}/transfer-to-kitchen`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ quantity })
-            });
-            if (!response.ok) {
-                const result = await response.json().catch(() => null);
-                throw new Error(result?.error || "Failed to transfer stock to the kitchen.");
-            }
-            close();
-            showToast(`Transferred ${quantity} ${item.unit || "pcs"} of "${item.productName}" to Kitchen Stock.`);
-            await loadLiveInventoryData();
-            if (typeof loadLiveMenuData === "function") await loadLiveMenuData();
-        } catch (err) {
-            console.error("Kitchen stock transfer failed:", err);
-            showToast(err.message, "error");
-            button.disabled = false;
-        }
-    };
-    quantityInput.addEventListener("input", () => {
-        const whole = String(quantityInput.value || "").split(/[.,]/, 1)[0].replace(/\D/g, "");
-        if (whole) quantityInput.value = String(Math.min(999, Number(whole)));
-    });
-    overlay.querySelector("[data-transfer-cancel]").addEventListener("click", close);
-    overlay.querySelector("[data-transfer-submit]").addEventListener("click", () => void submitTransfer());
-    overlay.addEventListener("click", event => {
-        if (event.target === overlay) close();
-    });
-    document.addEventListener("keydown", handleKey);
-    quantityInput.focus();
-}
-
 async function deleteInventoryItem() {
     if (!selectedInventoryId) {
         showToast("Please select an inventory row from the table first to delete.", "warning");
@@ -1034,12 +1062,9 @@ async function loadLiveInventoryData() {
 
 function getInventoryHealthStatus(item) {
     const inventoryStock = Math.max(0, Number(item.stock) || 0);
-    const kitchenStock = Math.max(0, Number(item.kitchenStock) || 0);
-    const availableStock = inventoryStock + kitchenStock;
     return computeMenuStockStatus(
         inventoryStock,
-        kitchenStock,
-        getInventoryMaxStock(item, availableStock),
+        getInventoryMaxStock(item, inventoryStock),
         item.unitsPerSale,
         item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
     ).status;
@@ -1078,13 +1103,12 @@ function renderInventoryTable(items) {
         expired: document.getElementById("invStatExpired")
     };
     if (Object.values(statsEls).some(Boolean)) {
-        const totalValue = (items || []).reduce((sum, item) => sum + Number(item.price || 0) *
-            (Number(item.stock || 0) + Number(item.kitchenStock || 0)), 0);
+        const totalValue = (items || []).reduce((sum, item) =>
+            sum + Number(item.price || 0) * Number(item.stock || 0), 0);
         const lowCount = (items || []).filter(item =>
             computeMenuStockStatus(
                 item.stock,
-                item.kitchenStock,
-                getInventoryMaxStock(item, Number(item.stock || 0) + Number(item.kitchenStock || 0)),
+                getInventoryMaxStock(item, Number(item.stock || 0)),
                 item.unitsPerSale,
                 item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
             ).status !== "Fresh / In Stock"
@@ -1124,15 +1148,13 @@ function renderInventoryTable(items) {
     const visibleItems = filtered.slice((inventoryPage - 1) * ADMIN_PAGE_SIZE, inventoryPage * ADMIN_PAGE_SIZE);
     tbody.innerHTML = visibleItems.map(item => {
         const stock = Number(item.stock ?? 0);
-        const kitchenStock = Number(item.kitchenStock ?? 0);
         const threshold = Number(item.reorderThreshold ?? item.lowStockThreshold ?? item.minStock ?? 10);
-        const availableStock = stock + kitchenStock;
-        const capacity = getInventoryMaxStock(item, availableStock);
-        const stockStatus = computeMenuStockStatus(stock, kitchenStock, capacity, item.unitsPerSale, threshold);
+        const capacity = getInventoryMaxStock(item, stock);
+        const stockStatus = computeMenuStockStatus(stock, capacity, item.unitsPerSale, threshold);
         const low = stockStatus.status !== "Fresh / In Stock";
         const unitsPerSale = Number(item.unitsPerSale);
         const stockDisplay = unitsPerSale === 0
-            ? `${availableStock} / ${stockStatus.effectiveMax} ${escapeHtml(item.unit || "pcs")} (${stockStatus.percentage}%)`
+            ? `${stock} / ${stockStatus.effectiveMax} ${escapeHtml(item.unit || "pcs")} (${stockStatus.percentage}%)`
             : `${stockStatus.saleableServings} / ${stockStatus.maxServings} servings (${stockStatus.percentage}%)`;
         const today = new Date();
         today.setHours(0, 0, 0, 0);
@@ -1197,7 +1219,7 @@ function renderInventoryTable(items) {
             <td><strong>${escapeHtml(item.productName)}</strong><small>${escapeHtml(String(item._id).slice(-8))} · ${escapeHtml(item.category)}</small><small>Batch ${escapeHtml(String(batchLabel))}</small>${agingBadge}</td>
             <td><span class="inv-rotation-badge">${escapeHtml(item.itemType || "Perishable")}</span><small>${rotationRule}</small></td>
             <td>${escapeHtml(recentBatch?.storageLocation || item.storageLocation || "Main Storage")}</td>
-            <td class="${low ? "low-stock-cell" : ""}"><strong>${stockDisplay}</strong><small>Main ${stock} • Kitchen ${kitchenStock} (${availableStock} / ${stockStatus.effectiveMax} ${escapeHtml(item.unit || "pcs")})</small></td>
+            <td class="${low ? "low-stock-cell" : ""}"><strong>${stockDisplay}</strong><small>${stock} / ${stockStatus.effectiveMax} ${escapeHtml(item.unit || "pcs")} in inventory</small></td>
             <td>₱${Number(item.price).toFixed(2)}</td>
             <td>${recentBatch?.purchaseDate ? new Date(recentBatch.purchaseDate).toLocaleDateString() : "—"}</td>
             <td class="${expiringBatches.length ? "inv-nearest-expiry-soon" : ""}">${escapeHtml(nearestExpiryText)}${expiryBadges ? `<div class="inv-expiry-alerts">${expiryBadges}</div>` : ""}</td>
@@ -1208,8 +1230,6 @@ function renderInventoryTable(items) {
                 <div class="inventory-row-actions">
                 <button type="button" class="restock-btn" data-restock-id="${item._id}" data-restock-type="inventory"
                     title="Add stock to this item">Restock</button>
-                <button type="button" class="transfer-kitchen-btn" data-transfer-kitchen-id="${escapeHtml(item._id)}"
-                    title="Transfer main inventory stock to the kitchen">Transfer to Kitchen</button>
                 <button type="button" class="loss-btn" data-loss-id="${item._id}"
                     title="Report loss or adjust batch stock">Report Loss / Adjust Stock</button>
                 </div>
@@ -1241,7 +1261,7 @@ function renderInventorySummary(items) {
     items.forEach(item => {
         const category = String(item.category || "").trim() || "Uncategorized";
         const unit = String(item.unit || "pcs");
-        const quantity = Math.max(0, Number(item.stock) || 0) + Math.max(0, Number(item.kitchenStock) || 0);
+        const quantity = Math.max(0, Number(item.stock) || 0);
         const summary = categories.get(category) || { name: category, items: 0, units: new Map(), value: 0, attention: 0 };
         summary.items += 1;
         summary.units.set(unit, (summary.units.get(unit) || 0) + quantity);
@@ -1271,7 +1291,7 @@ function renderInventorySummary(items) {
         <div class="inventory-summary-heading">
             <div>
                 <h3>Stock by Category</h3>
-                <span>Counts include usable inventory and kitchen stock.</span>
+                <span>Counts include current usable inventory stock.</span>
             </div>
             <span class="inventory-summary-total">${categories.size} categor${categories.size === 1 ? "y" : "ies"}</span>
         </div>

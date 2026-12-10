@@ -34,6 +34,7 @@ let activePanelId  = "dashboard-view";
 let currentAdminRole = "Admin";
 let currentAdminId = "";
 let currentAdminUsername = "";
+let adminDailySetupInventoryAvailable = true;
 
 // ── Profile Dropdown (animated open/close) ─────────────────────────────────
 
@@ -190,6 +191,145 @@ function setupAdminSubTabs() {
     });
 }
 
+function adminDailySetupStorageKey() {
+    return `adminDailySetupSeen:${currentAdminUsername || "admin"}`;
+}
+
+function renderAdminDailyRestockList() {
+    const list = document.getElementById("adminDailyRestockList");
+    if (!list) return;
+    if (!adminDailySetupInventoryAvailable) {
+        list.innerHTML = '<p class="daily-setup-restock-empty">Inventory could not be loaded. Refresh the dashboard or open Inventory to try again.</p>';
+        return;
+    }
+
+    const items = (allInventory || [])
+        .filter(item => ["Out of Stock", "Low Stock"].includes(getInventoryHealthStatus(item)))
+        .sort((a, b) => {
+            const statusOrder = status => status === "Out of Stock" ? 0 : 1;
+            return statusOrder(getInventoryHealthStatus(a)) - statusOrder(getInventoryHealthStatus(b))
+                || String(a.productName || "").localeCompare(String(b.productName || ""));
+        });
+    if (!items.length) {
+        list.innerHTML = '<p class="daily-setup-restock-empty">No inventory items are at or below their low-stock threshold today.</p>';
+        return;
+    }
+
+    list.innerHTML = items.map(item => {
+        const status = getInventoryHealthStatus(item);
+        const stock = Number(item.stock) || 0;
+        const threshold = Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? 0);
+        const formatQuantity = value => Number(value).toLocaleString("en-US", { maximumFractionDigits: 3 });
+        return `
+            <article class="daily-setup-restock-item">
+                <div>
+                    <strong>${escapeHtml(item.productName || "Unnamed item")}</strong>
+                    <span>${escapeHtml(status)} · ${formatQuantity(stock)} / ${formatQuantity(threshold)} ${escapeHtml(item.unit || "pcs")} minimum</span>
+                </div>
+                <button type="button" class="action-btn action-btn-primary" data-daily-restock-id="${escapeHtml(String(item._id))}" aria-label="Restock ${escapeHtml(item.productName || "inventory item")}">
+                    <i class="fas fa-boxes-stacked"></i> Restock
+                </button>
+            </article>`;
+    }).join("");
+}
+
+function closeAdminDailySetup() {
+    const overlay = document.getElementById("adminDailySetupOverlay");
+    if (!overlay) return;
+    overlay.classList.remove("open");
+    overlay.setAttribute("aria-hidden", "true");
+    document.removeEventListener("keydown", handleAdminDailySetupKeyDown);
+}
+
+function handleAdminDailySetupKeyDown(event) {
+    if (event.key !== "Escape" || document.getElementById("restockModalOverlay")?.classList.contains("open")) return;
+    closeAdminDailySetup();
+}
+
+function setupAdminDailySetup() {
+    const overlay = document.getElementById("adminDailySetupOverlay");
+    const targetInput = document.getElementById("adminDailyTargetAmount");
+    const saveTargetButton = document.getElementById("saveAdminDailyTargetBtn");
+    const targetStatus = document.getElementById("adminDailyTargetStatus");
+    if (!overlay || !targetInput || !saveTargetButton) return;
+
+    document.getElementById("adminDailySetupClose")?.addEventListener("click", closeAdminDailySetup);
+    document.getElementById("skipAdminDailySetupBtn")?.addEventListener("click", closeAdminDailySetup);
+    document.getElementById("doneAdminDailySetupBtn")?.addEventListener("click", closeAdminDailySetup);
+    overlay.addEventListener("click", event => {
+        if (event.target === overlay) closeAdminDailySetup();
+    });
+
+    saveTargetButton.addEventListener("click", async () => {
+        const targetDate = currentLocalDateStamp();
+        const targetDateInput = document.getElementById("salesTargetDate");
+        const targetAmountInput = document.getElementById("salesTargetAmount");
+        if (!targetDateInput || !targetAmountInput || !targetStatus) return;
+        targetDateInput.value = targetDate;
+        targetAmountInput.value = targetInput.value;
+        saveTargetButton.disabled = true;
+        targetStatus.textContent = "Saving today's target…";
+        try {
+            const saved = await saveSelectedSalesTarget();
+            targetStatus.textContent = saved
+                ? `Target saved for ${formatSalesReportDate(targetDate)}.`
+                : "Target was not saved. Check the amount and try again.";
+        } finally {
+            saveTargetButton.disabled = false;
+        }
+    });
+
+    document.getElementById("adminDailyRestockList")?.addEventListener("click", event => {
+        const button = event.target.closest("[data-daily-restock-id]");
+        if (!button) return;
+        const item = (allInventory || []).find(entry => String(entry._id) === button.dataset.dailyRestockId);
+        if (item) openRestockModal({ id: item._id, type: "inventory", label: item.productName, item });
+    });
+
+}
+
+async function openAdminDailySetup() {
+    const overlay = document.getElementById("adminDailySetupOverlay");
+    const targetInput = document.getElementById("adminDailyTargetAmount");
+    const dateText = document.getElementById("adminDailySetupDate");
+    const targetStatus = document.getElementById("adminDailyTargetStatus");
+    if (!overlay || !targetInput || currentAdminRole !== "Admin") return;
+    const today = currentLocalDateStamp();
+    try {
+        if (localStorage.getItem(adminDailySetupStorageKey()) === today) return;
+    } catch (err) {
+        console.warn("Could not read the daily setup dismissal for this browser.", err);
+    }
+
+    if (dateText) dateText.textContent = `Target date · ${formatSalesReportDate(today)}`;
+    if (targetStatus) targetStatus.textContent = "";
+    targetInput.value = "";
+    renderAdminDailyRestockList();
+    try {
+        const response = await apiFetch(`/api/sales-targets?date=${encodeURIComponent(today)}`);
+        if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || "Could not load today's saved target.");
+        }
+        const target = await response.json();
+        targetInput.value = target.targetAmount == null ? "" : String(target.targetAmount);
+    } catch (err) {
+        console.error("Daily setup target load failed:", err);
+        if (targetStatus) targetStatus.textContent = "Could not load the saved target; you can still enter and save one.";
+        showToast(err.message, "error");
+    }
+
+    overlay.classList.add("open");
+    overlay.setAttribute("aria-hidden", "false");
+    document.addEventListener("keydown", handleAdminDailySetupKeyDown);
+    try {
+        localStorage.setItem(adminDailySetupStorageKey(), today);
+    } catch (err) {
+        console.warn("Could not save the daily setup display date for this browser.", err);
+    }
+    targetInput.focus();
+}
+
 // ── Application Bootstrap ──────────────────────────────────────────────────
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -207,6 +347,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     // Components
     setupAdminSubTabs();
+    setupAdminDailySetup();
     setupSidebarNavigation();
     setupHeaderActions();
     setupGlobalSearch();
@@ -285,9 +426,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     const dashboardLoad = loadLiveDashboardData();
     const menuLoad = loadLiveMenuData();
     const notificationLoad = refreshNotificationSources();
-    Promise.allSettled([dashboardLoad, menuLoad, notificationLoad]).then(() => {
+    const inventoryLoad = currentAdminRole === "Admin" ? loadLiveInventoryData() : Promise.resolve(true);
+    Promise.allSettled([dashboardLoad, menuLoad, notificationLoad, inventoryLoad]).then(results => {
         renderSalesCharts(latestOrders, allProducts);
         populateInventoryLinkSelect();
+        adminDailySetupInventoryAvailable = results[3].status === "fulfilled" && results[3].value !== false;
         const query = new URLSearchParams(window.location.search);
         const inventoryId = query.get("focusInventory");
         const receiveStock = query.get("receiveStock") === "1";
@@ -305,6 +448,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
         if (inventoryId || productId) {
             window.history.replaceState(null, "", window.location.pathname);
+        } else if (currentAdminRole === "Admin") {
+            openAdminDailySetup();
         }
     });
 

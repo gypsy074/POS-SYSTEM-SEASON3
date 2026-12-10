@@ -10,7 +10,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS" />
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png" />
     <link rel="stylesheet" href="/js/pwa.css?v=5" />
-    <link rel="stylesheet" href="admin.css?v=70" />
+    <link rel="stylesheet" href="admin.css?v=79" />
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link
       rel="stylesheet"
@@ -454,6 +454,7 @@
           <div class="panel-header-title"><h2><i class="fas fa-chart-line"></i> Sales Analytics</h2></div>
           <nav class="admin-subtabs" aria-label="Sales analytics views">
             <button type="button" class="admin-subtab active" data-subtab="overview" aria-pressed="true">All Reports (Overview)</button>
+            <button type="button" class="admin-subtab" data-subtab="expenses" aria-pressed="false">Expenses Overview</button>
             <button type="button" class="admin-subtab" data-subtab="daily" aria-pressed="false">Daily Sales &amp; Target Report</button>
             <button type="button" class="admin-subtab" data-subtab="charts" aria-pressed="false">Sales &amp; Revenue Charts</button>
             <button type="button" class="admin-subtab" data-subtab="items" aria-pressed="false">Items Performance</button>
@@ -514,9 +515,100 @@
               </div>
             </section>
 
+            <section class="analytics-card sales-expense-overview-card" data-subtab-views="expenses" aria-label="Expense summary">
+              <div class="card-header">
+                <h3><i class="fas fa-receipt"></i> Expenses Overview</h3>
+                <div class="sales-expense-card-actions">
+                  <button type="button" class="admin-subtab-link" data-subtab-jump="daily">
+                    View daily details <i class="fas fa-arrow-right"></i>
+                  </button>
+                  <button
+                    type="button"
+                    class="sales-expense-help-button"
+                    id="salesExpenseHelpBtn"
+                    aria-haspopup="dialog"
+                    aria-controls="salesExpenseInfoDialog"
+                  >
+                    <i class="fas fa-circle-info" aria-hidden="true"></i> How it works
+                  </button>
+                </div>
+              </div>
+              <div class="sales-report-controls sales-expense-period-controls" aria-label="Expense report dates">
+                <label>From<input type="date" id="salesExpenseFrom" class="audit-date-filter"></label>
+                <label>Through<input type="date" id="salesExpenseTo" class="audit-date-filter"></label>
+                <button type="button" class="action-btn action-btn-primary" id="loadSalesExpensesBtn">
+                  <i class="fas fa-filter"></i> View expenses
+                </button>
+                <button type="button" class="action-btn action-btn-secondary" id="monthToDateExpensesBtn">
+                  <i class="fas fa-calendar-day"></i> Month to date
+                </button>
+              </div>
+              <p class="settings-hint" id="salesExpensePeriod">Load a sales report to see expenses.</p>
+              <div class="sales-expense-summary-grid">
+                <div><span>Total Expenses (COGS + Waste)</span><strong id="salesExpenseTotal">—</strong></div>
+                <div><span>Order COGS</span><strong id="salesExpenseOrderCogs">—</strong></div>
+                <div><span>Waste Cost</span><strong id="salesExpenseWaste">—</strong></div>
+                <div><span>Inventory Purchases (separate)</span><strong id="salesExpensePurchases">—</strong></div>
+              </div>
+              <p class="sales-expense-note" id="salesExpenseCoverage">
+                Inventory purchases are shown separately to avoid double-counting stock costs. Order COGS uses saved costs from inventory-linked recipes.
+              </p>
+            </section>
+
+            <dialog
+              class="sales-expense-info-dialog"
+              id="salesExpenseInfoDialog"
+              aria-labelledby="salesExpenseInfoTitle"
+              aria-describedby="salesExpenseInfoIntro"
+            >
+              <div class="sales-expense-info-content">
+                <div class="sales-expense-info-header">
+                  <div>
+                    <p class="sales-expense-info-eyebrow">SALES ANALYTICS</p>
+                    <h2 id="salesExpenseInfoTitle">How Expenses Overview works</h2>
+                  </div>
+                  <button
+                    type="button"
+                    class="sales-expense-info-close"
+                    id="salesExpenseInfoCloseBtn"
+                    aria-label="Close expense explanation"
+                  >
+                    <i class="fas fa-xmark" aria-hidden="true"></i>
+                  </button>
+                </div>
+                <p id="salesExpenseInfoIntro">
+                  These amounts cover the selected report period (month to date by default) and use inventory costs recorded by the POS.
+                </p>
+                <div class="sales-expense-info-items">
+                  <section>
+                    <h3>Order COGS (Cost of Goods Sold)</h3>
+                    <p>COGS means Cost of Goods Sold: the cost of inventory ingredients used to make completed orders. It is calculated from the quantities deducted and saved batch costs. Older orders may use the current batch cost when no saved cost is available.</p>
+                  </section>
+                  <section>
+                    <h3>Waste Cost</h3>
+                    <p>The recorded cost of stock written off as waste. Supplier returns are not counted as waste.</p>
+                  </section>
+                  <section class="sales-expense-info-total">
+                    <h3>Total Expenses</h3>
+                    <p><strong>Order COGS + Waste Cost</strong>. Inventory purchases are not added here, so stock that has not been used is not counted twice.</p>
+                  </section>
+                  <section>
+                    <h3>Inventory Purchases (separate)</h3>
+                    <p>The cost of stock received during the period, based on received quantity × unit cost, including delivery quantities logged as defective. It is shown separately and excluded from Total Expenses.</p>
+                  </section>
+                </div>
+                <p class="sales-expense-info-note">
+                  “Orders without full COGS” counts completed orders with incomplete saved ingredient-cost data. Their COGS may be understated. This report does not include overhead such as rent, wages, or utilities.
+                </p>
+                <form method="dialog" class="sales-expense-info-footer">
+                  <button type="submit" class="action-btn action-btn-primary">Got it</button>
+                </form>
+              </div>
+            </dialog>
+
             <section class="transactions-section sales-target-report" data-subtab-views="daily" aria-labelledby="salesTargetReportTitle">
               <div class="section-header" id="salesTargetReportTitle"><i class="fas fa-bullseye"></i> Daily Sales &amp; Target Report</div>
-              <p class="settings-hint">Targets are saved per date. Net sales include completed orders only; voids and refunds are shown separately.</p>
+              <p class="settings-hint">Targets are saved per date. Total expenses are order COGS plus recorded waste. Inventory purchases are reported separately to avoid double-counting stock costs.</p>
               <div class="sales-report-controls">
                 <label>Target date<input type="date" id="salesTargetDate" class="audit-date-filter"></label>
                 <label>Target sales (₱)<input type="number" id="salesTargetAmount" min="0.01" step="0.01" inputmode="decimal"></label>
@@ -530,7 +622,9 @@
                 <table class="sales-target-table">
                   <thead><tr>
                     <th>Date</th><th>Target Sales</th><th>Gross Sales</th><th>Voids &amp; Refunds</th>
-                    <th>Net Sales</th><th>Wasted Food Cost</th><th>Variance (Net - Target)</th><th>Achievement %</th>
+                    <th>Net Sales</th><th>Order COGS</th><th>Wasted Food Cost</th><th>Total Expenses</th>
+                    <th>Inventory Purchases (separate)</th><th>Orders without full COGS</th>
+                    <th>Variance (Net - Target)</th><th>Achievement %</th>
                   </tr></thead>
                   <tbody id="salesTargetReportBody"></tbody>
                 </table>
@@ -986,7 +1080,7 @@
                       <th>Item ID / Name / Batch</th>
                       <th>Type / Rotation</th>
                       <th>Storage Location</th>
-                      <th>Usable Qty (Inventory + Kitchen)</th>
+                      <th>Usable Qty</th>
                       <th>Unit Cost</th>
                       <th>Date Received</th>
                       <th>Nearest Expiry</th>
@@ -1097,13 +1191,20 @@
                           </div>
                         </div>
                         <div class="inline-input">
-                          <label for="invUnit">Inventory Unit:</label>
+                          <label for="invUnit">Track stock in:</label>
                           <select id="invUnit">
                             <option value="g">g</option>
                             <option value="mL">mL</option>
                             <option value="pcs">pcs</option>
                             <option value="packs">packs</option>
                           </select>
+                        </div>
+                        <div class="inline-input">
+                          <label for="invPurchaseUnitName">
+                            <span>Purchase Unit:</span>
+                            <small class="inventory-field-meta">What you buy, such as a bottle or bag</small>
+                          </label>
+                          <input type="text" id="invPurchaseUnitName" maxlength="40" placeholder="e.g. bottle" value="unit">
                         </div>
                       </div>
                       <div class="form-row-group">
@@ -1126,7 +1227,6 @@
                             <option>Main Storage</option>
                             <option>Chiller / Freezer</option>
                             <option>Dry Pantry</option>
-                            <option>Kitchen Station</option>
                           </select>
                         </div>
                         <div class="inline-input">
@@ -1164,11 +1264,32 @@
                       </div>
                       <div class="form-row-group">
                         <div class="inline-input">
-                          <label for="invPrice">
-                            <span>Unit Cost:</span>
-                            <small class="inventory-field-meta" id="invPriceUnitHint">Price per inventory unit (pcs)</small>
+                          <label for="invPurchaseUnitSize">
+                            <span>Amount inside each package:</span>
+                            <small class="inventory-field-meta" id="invPurchaseUnitSizeHint">Enter the amount in the selected stock unit</small>
                           </label>
-                          <input type="number" step="0.01" id="invPrice" />
+                          <input type="number" id="invPurchaseUnitSize" min="0.001" step="0.001" value="1" />
+                        </div>
+                      </div>
+                      <div class="form-row-group" id="invOpeningQuantityGroup">
+                        <div class="inline-input">
+                          <label for="invOpeningPackageQuantity">
+                            <span>Opening quantity:</span>
+                            <small class="inventory-field-meta">Number of packages you already have</small>
+                          </label>
+                          <input type="number" id="invOpeningPackageQuantity" min="0" step="1" value="0" />
+                        </div>
+                      </div>
+                      <p class="inventory-hint form-row-wide" id="invOpeningStockPreview">
+                        Opening stock: 0 units.
+                      </p>
+                      <div class="form-row-group">
+                        <div class="inline-input">
+                          <label for="invPrice">
+                            <span>Price upon purchase:</span>
+                            <small class="inventory-field-meta" id="invPriceUnitHint">Price per unit</small>
+                          </label>
+                          <input type="number" id="invPrice" min="0" step="0.01" />
                         </div>
                         <div class="inline-input">
                           <label for="invStock">
@@ -1179,7 +1300,7 @@
                         </div>
                       </div>
                       <p class="inventory-hint form-row-wide">
-                        <i class="fas fa-circle-info"></i> Max sets the 100% full-capacity ceiling; Min is the raw-stock trigger for Low Stock alerts. Both use the selected Inventory Unit.
+                        <i class="fas fa-circle-info"></i> Example: 1 bottle contains 1,000 mL. For 2 bottles, enter 1,000 as the amount inside each package and 2 as the opening quantity; stock becomes 2,000 mL. Enter the price of one bottle, and the system calculates the price per mL. Max is the stock-capacity limit, separate from the quantity you have now.
                       </p>
                       <div class="form-row-group">
                         <div class="inline-input">
@@ -1211,16 +1332,8 @@
                         deducted from this supply every time the linked menu
                         product is sold or wasted. 1 = one unit per sale, 2 =
                         two units, 0 = tracked but never consumed. Sales use
-                        Kitchen Stock first, then main Inventory Stock when
-                        fallback is enabled.
+                      the available inventory stock directly.
                       </p>
-                      <div class="form-row-group form-row-wide">
-                        <label class="settings-toggle">
-                          <input type="checkbox" id="invFallbackToInventory" checked>
-                          <span class="toggle-track"></span>
-                          <span>Allow fallback to Inventory Stock when Kitchen Stock is short</span>
-                        </label>
-                      </div>
                       <div class="form-row-group form-row-wide">
                         <div class="inline-input">
                           <label>Status:</label>
@@ -1375,9 +1488,15 @@
 
             <section class="transactions-section" data-subtab-views="inventory">
               <div class="section-header"><i class="fas fa-boxes-stacked"></i> Inventory Item / Unit Reference</div>
-              <p class="settings-hint">Inventory items are the live Inventory records. Units are standardized to g, mL, pcs, or packs.</p>
+              <p class="settings-hint">Add custom units such as “pump” here. They will be available in the Inventory Unit list when adding or editing a supply.</p>
+              <div class="reference-form-row">
+                <label for="referenceUnitName">New inventory unit
+                  <input type="text" id="referenceUnitName" maxlength="32" placeholder="e.g. pump">
+                </label>
+                <button type="button" class="action-btn action-btn-primary" id="saveReferenceUnitBtn">Add Unit</button>
+              </div>
               <div class="table-container reference-units-table"><table>
-                <thead><tr><th>Standard Unit</th><th>Use</th></tr></thead>
+                <thead><tr><th>Inventory Unit</th><th>Use</th></tr></thead>
                 <tbody id="referenceUnitsBody"></tbody>
               </table></div>
               <div class="table-container reference-inventory-table"><table>
@@ -1670,13 +1789,64 @@
             </button>
           </div>
         </dialog>
+
+        <div
+          class="admin-modal-overlay admin-daily-setup-overlay"
+          id="adminDailySetupOverlay"
+          role="dialog"
+          aria-modal="true"
+          aria-hidden="true"
+          aria-labelledby="adminDailySetupTitle"
+          aria-describedby="adminDailySetupDescription"
+        >
+          <section class="admin-modal-dialog admin-modal-lg admin-daily-setup-dialog">
+            <header class="admin-modal-head">
+              <h3 id="adminDailySetupTitle"><i class="fas fa-sun"></i> Start of day</h3>
+              <button type="button" class="admin-modal-close" id="adminDailySetupClose" aria-label="Close daily setup">&times;</button>
+            </header>
+            <div class="admin-modal-body admin-daily-setup-body">
+              <p class="settings-hint" id="adminDailySetupDescription">
+                Set today's sales target and review inventory that is at or below its low-stock threshold.
+              </p>
+              <section class="daily-setup-target-section" aria-labelledby="adminDailyTargetHeading">
+                <div>
+                  <h4 id="adminDailyTargetHeading">Today's sales target</h4>
+                  <p class="settings-hint" id="adminDailySetupDate"></p>
+                </div>
+                <div class="daily-setup-target-controls">
+                  <label for="adminDailyTargetAmount">Target amount (₱)</label>
+                  <div>
+                    <input type="number" id="adminDailyTargetAmount" min="0.01" step="0.01" inputmode="decimal" placeholder="Enter today's target">
+                    <button type="button" class="action-btn action-btn-primary" id="saveAdminDailyTargetBtn">
+                      <i class="fas fa-save"></i> Save target
+                    </button>
+                  </div>
+                  <p class="settings-hint" id="adminDailyTargetStatus" aria-live="polite"></p>
+                </div>
+              </section>
+              <section class="daily-setup-restock-section" aria-labelledby="adminDailyRestockHeading">
+                <div class="daily-setup-section-heading">
+                  <div>
+                    <h4 id="adminDailyRestockHeading">Inventory to restock</h4>
+                    <p class="settings-hint">Choose an item to open the existing Restock form, including its batch and supplier details.</p>
+                  </div>
+                </div>
+                <div id="adminDailyRestockList" class="daily-setup-restock-list" aria-live="polite"></div>
+              </section>
+            </div>
+            <footer class="daily-setup-footer">
+              <button type="button" class="action-btn action-btn-secondary" id="skipAdminDailySetupBtn">Skip for today</button>
+              <button type="button" class="action-btn action-btn-primary" id="doneAdminDailySetupBtn">Done</button>
+            </footer>
+          </section>
+        </div>
       </main>
     </div>
 
     <!-- Utilities -->
     <script src="js/api.js?v=2"></script>
     <script src="../js/replenishment.js?v=3"></script>
-    <script src="js/references.js?v=2"></script>
+    <script src="js/references.js?v=3"></script>
     <script src="js/toast.js"></script>
     <script src="js/confirm.js"></script>
     <script src="../js/passwordToggle.js?v=12"></script>
@@ -1688,20 +1858,20 @@
     <script src="js/header.js?v=43"></script>
 
     <!-- Feature Modules -->
-    <script src="js/dashboard.js?v=60"></script>
+    <script src="js/dashboard.js?v=62"></script>
     <script src="js/returns.js?v=2"></script>
-    <script src="js/sales-report.js?v=3"></script>
+    <script src="js/sales-report.js?v=7"></script>
     <script src="js/insights.js?v=42"></script>
-    <script src="js/menu.js?v=47"></script>
+    <script src="js/menu.js?v=48"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
     <script src="js/users.js?v=45"></script>
-    <script src="js/inventory.js?v=55"></script>
-    <script src="js/restock.js?v=5"></script>
+    <script src="js/inventory.js?v=60"></script>
+    <script src="js/restock.js?v=8"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=2"></script>
     <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <!-- Main Entry Point (runs last) -->
-    <script src="admin.js?v=49"></script>
+    <script src="admin.js?v=50"></script>
 
     <!-- Shared account/session panel -->
     <script src="js/account.js?v=44"></script>

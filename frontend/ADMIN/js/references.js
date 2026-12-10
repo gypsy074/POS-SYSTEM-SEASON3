@@ -8,7 +8,7 @@ async function loadReferenceUnits() {
     const response = await apiFetch("/api/reference/units");
     if (!response.ok) {
         const payload = await response.json().catch(() => null);
-        throw new Error(payload?.error || "Failed to load standardized inventory units.");
+        throw new Error(payload?.error || "Failed to load inventory units.");
     }
     const units = await response.json();
     referenceUnitCache = Array.isArray(units) ? units : [];
@@ -38,6 +38,7 @@ async function loadReferenceCategories(scope, includeInactive = false) {
 
 function setupReferenceTables() {
     if (currentAdminRole !== "Admin") return;
+    document.getElementById("saveReferenceUnitBtn")?.addEventListener("click", saveReferenceUnit);
     document.getElementById("saveReferenceCategoryBtn")?.addEventListener("click", saveReferenceCategory);
     document.getElementById("referenceCategoriesBody")?.addEventListener("click", handleReferenceCategoryAction);
     document.getElementById("saveReferenceDiscountBtn")?.addEventListener("click", saveReferenceDiscount);
@@ -50,6 +51,44 @@ function setupReferenceTables() {
     document.querySelector('.nav-btn[data-target="reference-view"]')?.addEventListener("click", loadReferenceTables);
     clearReferenceDiscountForm();
     loadReferenceTables();
+}
+
+async function saveReferenceUnit() {
+    const input = document.getElementById("referenceUnitName");
+    const button = document.getElementById("saveReferenceUnitBtn");
+    const name = input?.value.trim() || "";
+    if (!name) {
+        showToast("Enter an inventory unit name.", "warning");
+        input?.focus();
+        return;
+    }
+
+    if (button) button.disabled = true;
+    try {
+        const response = await apiFetch("/api/reference/units", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name })
+        });
+        if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            throw new Error(payload?.error || "Failed to add inventory unit.");
+        }
+
+        input.value = "";
+        showToast(`Inventory unit "${name}" added.`);
+        try {
+            await loadReferenceItems();
+        } catch (err) {
+            console.error("Inventory unit added but reference refresh failed:", err);
+            showToast(`Inventory unit "${name}" was added, but the list could not be refreshed.`, "warning");
+        }
+    } catch (err) {
+        console.error("Inventory unit save failed:", err);
+        showToast(err.message, "error");
+    } finally {
+        if (button) button.disabled = false;
+    }
 }
 
 async function loadReferenceTables() {
@@ -331,7 +370,7 @@ function renderReferenceItems(inventory, units = referenceUnitCache) {
     }
     const unitsBody = document.getElementById("referenceUnitsBody");
     if (unitsBody) {
-        unitsBody.innerHTML = units.map(unit => `<tr><td>${escapeHtml(unit)}</td><td>Standard inventory unit</td></tr>`).join("")
+        unitsBody.innerHTML = units.map(unit => `<tr><td>${escapeHtml(unit)}</td><td>Selectable for inventory quantities</td></tr>`).join("")
             || '<tr><td colspan="2">No units available.</td></tr>';
     }
 }

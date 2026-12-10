@@ -4,25 +4,29 @@ This document explains how the Admin inventory module records supplies, manages 
 
 ## 1. Inventory item setup
 
-Create a supply item from **Admin → Inventory → Add Supply Item**. Enter the item name, category, unit, unit cost, starting Main Inventory stock, reorder threshold, and optional menu item links.
+Create a supply item from **Admin → Inventory → Add Supply Item**. Choose the inventory unit used by recipes and stock tracking, name the purchase unit (for example, bottle or bag), then enter how many inventory units are in one package, how many packages you already have, and the price per package. The app converts the opening quantity and purchase price into inventory units for stock and costing. Set **Main Inventory Stock (Max)** separately as the capacity ceiling.
+
+For example, `2` bottles with `1,000 mL` each add `2,000 mL` to opening stock. If each bottle costs `₱200`, the stored inventory cost is `₱0.20/mL`.
 
 For linked menu items, configure **Units per Sale** to indicate how much of this supply one menu item consumes. For example, enter `20` if one drink uses 20 g of coffee beans. An item can also be left unlinked and managed as a standalone supply.
+
+To use a unit not in the default list, add it under **Admin → Reference Tables → Inventory Item / Unit Reference** (for example, `pump`). It then becomes selectable for inventory supplies. Choose a unit that matches how stock is counted, since stock quantities and recipe usage use that same unit.
 
 Item setup and menu-link calculations are implemented in [`backend/server.js`](backend/server.js) and the Admin form is in [`frontend/ADMIN/admin.html`](frontend/ADMIN/admin.html).
 
 ## 2. Receiving supplies
 
-Use **Receive** to record each delivery as a batch. The receiving form can record:
+Use **Restock** to record each delivery as a batch. Enter good and defective package counts, contents per package, and the purchase price per package. The app converts those counts and price into inventory units. The form can also record:
 
-- Good quantity and defective quantity
-- Unit cost
+- Good and defective package counts
+- Contents per package and purchase price per package
 - Date received and expiration date
 - Supplier, storage location, and batch/lot number
 - Item type: perishable or non-perishable
 
 Good quantity is added to usable Main Inventory stock. Defective quantity is retained as a defective batch record, but is not included in usable stock. Receiving more stock creates another batch rather than replacing the history of earlier deliveries.
 
-For example, receiving 12 good units and 2 defective units adds 12 usable units; the other 2 are recorded but excluded from available stock.
+For example, restocking 2 good bottles and 1 defective bottle, each containing `1,000 mL`, adds `2,000 mL` to usable stock and records `1,000 mL` as defective.
 
 See the [`Receive` API handler](backend/server.js#L2954).
 
@@ -37,36 +41,11 @@ When stock is consumed:
 
 These rules keep batch consumption predictable and preserve traceability for losses and audits. See the [batch usability and consumption helpers](backend/server.js#L796).
 
-## 4. Main Inventory and Kitchen stock
+## 4. Inventory stock
 
-Each supply has two stock locations:
+Each supply has one stock quantity, `stock`, representing all usable inventory. Restocking adds a batch to this same stock, and there is no separate location transfer.
 
-- `stock`: usable quantity in Main Inventory
-- `kitchenStock`: quantity transferred to the Kitchen
-
-The Admin table shows both amounts, plus their combined quantity:
-
-```text
-Total available supply = Main Inventory stock + Kitchen stock
-```
-
-Example:
-
-```text
-Main: 10 units
-Kitchen: 2 units
-Total: 12 units
-```
-
-**Transfer to Kitchen** moves stock between locations; it does not increase the total:
-
-```text
-Before: Main 10 + Kitchen 2 = 12
-Transfer: 3
-After:  Main  7 + Kitchen 5 = 12
-```
-
-Transfers consume usable Main batches using the item's rotation rule. The quantity must be a whole number from 1 to 999. See the [Kitchen transfer handler](backend/server.js#L3035).
+When older records contain stock in a separate kitchen location, startup moves that quantity into Main Inventory as a traceable legacy batch before removing the old location field.
 
 ## 5. How an order consumes supply
 
@@ -76,14 +55,13 @@ For every linked supply, the backend calculates the required quantity:
 Required supply = menu quantity ordered × units per sale
 ```
 
-It uses Kitchen stock first, then Main Inventory if **Fallback to Inventory** is enabled:
+The required quantity is deducted directly from the supply's usable inventory batches:
 
 ```text
-Kitchen quantity used = min(required supply, Kitchen stock)
-Main quantity used = required supply - Kitchen quantity used
+Inventory quantity used = required supply
 ```
 
-Example: three drinks use 20 g of beans each, so the order needs 60 g. If Kitchen has 40 g, the order uses 40 g from Kitchen and 20 g from Main. If fallback is disabled, stock in Main cannot cover a Kitchen shortage.
+Example: three drinks use 20 g of beans each, so the order needs 60 g. The order can proceed when at least 60 usable grams are available.
 
 If any required supply is unavailable, the order is rejected and any stock already reserved for that order is restored. See the [order reservation logic](backend/server.js#L1948).
 
@@ -95,7 +73,7 @@ For a linked supply, the number of menu servings supported by it is:
 Servings supported = floor(available supply quantity ÷ units per sale)
 ```
 
-When fallback is enabled, available supply includes usable Main stock and Kitchen stock. When fallback is disabled, only Kitchen stock counts. If a menu item requires multiple linked supplies, the supply that supports the fewest servings limits the menu item's available stock.
+Available supply is the usable inventory quantity. If a menu item requires multiple linked supplies, the supply that supports the fewest servings limits the menu item's available stock.
 
 Example: a menu item uses 20 g of beans per serving and there are 75 g available:
 
@@ -107,8 +85,8 @@ See [`syncProductsFromInventory`](backend/server.js#L628).
 
 ## 7. Low-stock status, totals, and audit
 
-- **Low stock:** Main plus Kitchen stock is compared with the item's reorder/low-stock threshold. At or below the threshold, the item is considered low.
-- **Displayed stock value:** calculated as `item price × (Main stock + Kitchen stock)`. This is an estimate based on the item's configured price, not a weighted average of batch costs.
+- **Low stock:** usable inventory stock is compared with the item's reorder/low-stock threshold. At or below the threshold, the item is considered low.
+- **Displayed stock value:** calculated as `item price × usable inventory stock`. This is an estimate based on the item's configured price, not a weighted average of batch costs.
 - **Expiry status:** active batches expiring within five days are highlighted; past-expiry batches are flagged.
 - **Aging stock:** the Audit & Aging Stock view highlights items that have not been used for 14 or more days.
 
