@@ -18,6 +18,54 @@ const activeSalesFilters = { day: [], week: [], month: [] };
 let salesFilterOptionsBuilt = false;
 let salesFilterMode = "all";
 let realtimeReplenishmentNotifications = [];
+let adminNotificationReadKeys = new Set();
+let adminNotificationReadStateLoaded = false;
+let adminNotificationReadStatePromise = null;
+
+function loadAdminNotificationReadState() {
+    if (adminNotificationReadStatePromise || adminNotificationReadStateLoaded) return;
+    adminNotificationReadStatePromise = apiFetch("/api/notifications/read-state")
+        .then(async response => {
+            if (!response.ok) throw new Error(`Failed to load notification read state (HTTP ${response.status}).`);
+            const keys = await response.json();
+            if (!Array.isArray(keys)) throw new Error("Notification read state was not a list.");
+            keys.forEach(key => adminNotificationReadKeys.add(key));
+        })
+        .catch(err => {
+            console.error("Notification read state load error:", err);
+            showToast("Couldn't load notification read status. Notifications are shown as unread.", "warning");
+        })
+        .finally(() => {
+            adminNotificationReadStateLoaded = true;
+            adminNotificationReadStatePromise = null;
+            renderNotifications();
+        });
+}
+
+async function markAdminNotificationsRead(keys) {
+    const uniqueKeys = [...new Set(keys.filter(Boolean))];
+    if (!uniqueKeys.length) return;
+    try {
+        for (let index = 0; index < uniqueKeys.length; index += 100) {
+            const batch = uniqueKeys.slice(index, index + 100);
+            const response = await apiFetch("/api/notifications/read-state", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ keys: batch })
+            });
+            if (!response.ok) {
+                const payload = await response.json().catch(() => null);
+                throw new Error(payload?.error || `Failed to save notification read status (HTTP ${response.status}).`);
+            }
+            batch.forEach(key => adminNotificationReadKeys.add(key));
+        }
+        renderNotifications();
+    } catch (err) {
+        console.error("Notification read state save error:", err);
+        renderNotifications();
+        showToast("Couldn't save notification read status. Please try again.", "error");
+    }
+}
 
 function localDashboardDateStamp(date) {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -599,22 +647,14 @@ function closeUpdatesSectionOnEsc(e) {
     if (e.key === "Escape") closeUpdatesSection();
 }
 
+function replenishmentEntityKey(notification) {
+    const itemId = notification.itemId || notification.inventoryId || notification.productId || notification.id;
+    return `replenishment-item:${notification.itemKind || (notification.inventoryId ? "Inventory" : "Menu")}:${itemId}`;
+}
+
 function buildNotificationItems() {
     const items = [];
     const ai = window.__aiInsightsData || {};
-    realtimeReplenishmentNotifications.forEach(notification => {
-        items.push({
-            icon: "fa-boxes-stacked",
-            flagged: true,
-            nav: notification.inventoryId ? "inventory-view" : "menu-view",
-            productId: notification.productId,
-            inventoryId: notification.inventoryId,
-            replenishmentEventId: notification.id,
-            replenishAction: Boolean(notification.inventoryId),
-            title: notification.title,
-            sub: notification.body
-        });
-    });
     const lowStockProducts = getLowStockNotificationProducts();
     const lowStockInventory = getLowStockInventoryItems();
     const lowStockNames = new Set([
@@ -626,8 +666,11 @@ function buildNotificationItems() {
         const stock = getMenuProductNotificationStock(product);
         const soldOut = isNotificationProductSoldOut(product, stock);
         items.push({
+            key: `menu-stock:${product._id}:${soldOut ? "out" : "low"}`,
+            entityKey: `replenishment-item:Menu:${product._id}`,
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             flagged: true,
+            criticalActive: soldOut,
             nav: "menu-view",
             productId: product._id,
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
@@ -636,18 +679,40 @@ function buildNotificationItems() {
     });
 
     lowStockInventory.forEach(inventoryItem => {
+        const usableStock = Number(inventoryItem.stock ?? 0) + Number(inventoryItem.kitchenStock ?? 0);
+        const outOfStock = usableStock <= 0;
         items.push({
+            key: `inventory-stock:${inventoryItem._id}:${outOfStock ? "out" : "low"}`,
+            entityKey: `replenishment-item:Inventory:${inventoryItem._id}`,
             icon: "fa-boxes-stacked",
             flagged: true,
+            criticalActive: outOfStock,
             nav: "inventory-view",
             inventoryId: inventoryItem._id,
-            title: `Supply low — ${inventoryItem.productName}`,
-            sub: `${Number(inventoryItem.stock ?? 0) + Number(inventoryItem.kitchenStock ?? 0)} usable · threshold ${Number(inventoryItem.reorderThreshold ?? inventoryItem.lowStockThreshold ?? inventoryItem.minStock ?? 10)} · Select to view and restock`
+            title: `${outOfStock ? "Supply out of stock" : "Supply low"} — ${inventoryItem.productName}`,
+            sub: `${usableStock} usable · threshold ${Number(inventoryItem.reorderThreshold ?? inventoryItem.lowStockThreshold ?? inventoryItem.minStock ?? 10)} · Select to view and restock`
+        });
+    });
+
+    realtimeReplenishmentNotifications.forEach(notification => {
+        items.push({
+            key: `replenishment:${notification.id}`,
+            entityKey: replenishmentEntityKey(notification),
+            icon: "fa-boxes-stacked",
+            flagged: true,
+            nav: notification.inventoryId ? "inventory-view" : "menu-view",
+            productId: notification.productId,
+            inventoryId: notification.inventoryId,
+            replenishmentEventId: notification.id,
+            replenishAction: Boolean(notification.inventoryId),
+            title: notification.title,
+            sub: notification.body
         });
     });
 
     (ai.restock || []).filter(item => !lowStockNames.has(String(item.name || "").trim().toLowerCase())).slice(0, 3).forEach(r => {
         items.push({
+            key: `ai-restock:${String(r.name || "").trim().toLowerCase()}`,
             icon: "fa-boxes-stacked",
             flagged: true,
             nav: "menu-view",
@@ -658,6 +723,7 @@ function buildNotificationItems() {
 
     ((ai.wasteInsights && ai.wasteInsights.items) || []).slice(0, 3).forEach(w => {
         items.push({
+            key: `waste-insight:${String(w.name || "").trim().toLowerCase()}`,
             icon: "fa-recycle",
             flagged: true,
             nav: "waste-view",
@@ -668,6 +734,7 @@ function buildNotificationItems() {
 
     (ai.anomalies || []).slice(0, 3).forEach(a => {
         items.push({
+            key: `anomaly:${String(a.label || "").trim().toLowerCase()}`,
             icon: "fa-exclamation-triangle",
             flagged: true,
             nav: "dashboard-view",
@@ -678,6 +745,7 @@ function buildNotificationItems() {
 
     (latestWaste || []).slice(0, 2).forEach(waste => {
         items.push({
+            key: `waste:${waste._id || `${waste.productName}:${waste.date}`}`,
             icon: "fa-trash-can",
             flagged: true,
             nav: "waste-view",
@@ -691,6 +759,7 @@ function buildNotificationItems() {
         .slice(0, 3)
         .forEach(order => {
             items.push({
+                key: `order:${order.receiptId || order._id}`,
                 icon: "fa-clipboard-check",
                 flagged: false,
                 nav: "dashboard-view",
@@ -707,23 +776,39 @@ function renderNotifications() {
     const panel = document.getElementById("notificationDropdown");
     if (!panel) return;
 
-    const items = buildNotificationItems();
-    panel.innerHTML = items.length
-        ? items.map(item => `
-            <div class="notification-alert-row">
+    if (!adminNotificationReadStateLoaded) loadAdminNotificationReadState();
+    const seenKeys = new Set();
+    const items = buildNotificationItems().filter(item => {
+        const identity = item.entityKey || item.key;
+        if (!item.key || seenKeys.has(identity)) return false;
+        seenKeys.add(identity);
+        return true;
+    });
+    const unreadCount = items.filter(item => !adminNotificationReadKeys.has(item.key)).length;
+    panel.innerHTML = `
+        <div class="notification-panel-header">
+            <strong>Notifications <span>${unreadCount} unread</span></strong>
+        </div>
+        ${items.length
+        ? items.map(item => {
+            const isRead = adminNotificationReadKeys.has(item.key);
+            return `
+            <div class="notification-alert-row${isRead ? " is-read" : " is-unread"}${item.criticalActive ? " is-active" : ""}">
                 <button type="button" class="notification-item${item.flagged ? " notification-item-danger" : ""}"
                     data-nav="${item.nav}"
+                    data-notification-key="${escapeHtml(item.key)}"
                     ${item.productId ? `data-menu-product-id="${escapeHtml(item.productId)}"` : ""}
                     ${item.inventoryId ? `data-inventory-id="${escapeHtml(item.inventoryId)}"` : ""}
                     ${item.orderReceiptId ? `data-order-receipt="${escapeHtml(item.orderReceiptId)}"` : ""}
                     ${item.replenishmentEventId ? `data-replenishment-event-id="${escapeHtml(item.replenishmentEventId)}"` : ""}
-                    aria-label="${escapeHtml(item.title)}">
+                    aria-label="${escapeHtml(item.title)}${isRead ? ", read" : ", unread"}">
                     <i class="fas ${item.icon}"></i>
                     <div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.sub)}</span></div>
                 </button>
-                ${item.replenishAction ? `<button type="button" class="notification-replenish-action" data-replenish-inventory="${escapeHtml(item.inventoryId)}">Replenish</button>` : ""}
-            </div>`).join("")
-        : `<div class="notification-item"><i class="fas fa-circle-check"></i><div><strong>All clear</strong><span>No alerts right now</span></div></div>`;
+                ${item.replenishAction ? `<button type="button" class="notification-replenish-action" data-notification-key="${escapeHtml(item.key)}" data-replenish-inventory="${escapeHtml(item.inventoryId)}">Replenish</button>` : ""}
+            </div>`;
+        }).join("")
+        : `<div class="notification-item"><i class="fas fa-circle-check"></i><div><strong>All clear</strong><span>No alerts right now</span></div></div>`}`;
     window.syncDesktopAlertPermissionUi?.(panel);
 
     if (!window.__notifBound) {
@@ -731,6 +816,7 @@ function renderNotifications() {
         panel.addEventListener("click", event => {
             const replenishButton = event.target.closest("[data-replenish-inventory]");
             if (replenishButton) {
+                markAdminNotificationsRead([replenishButton.dataset.notificationKey]);
                 const inventoryId = replenishButton.dataset.replenishInventory;
                 const item = (allInventory || []).find(entry => String(entry._id) === String(inventoryId));
                 if (typeof closeNotificationDropdown === "function") closeNotificationDropdown();
@@ -743,6 +829,7 @@ function renderNotifications() {
             }
             const item = event.target.closest(".notification-item[data-nav]");
             if (!item) return;
+            markAdminNotificationsRead([item.dataset.notificationKey]);
             if (typeof closeNotificationDropdown === "function") closeNotificationDropdown();
             if (item.dataset.menuProductId && typeof prepareMenuProductNotification === "function") {
                 prepareMenuProductNotification(item.dataset.menuProductId);
@@ -777,9 +864,8 @@ function renderNotifications() {
 
     const badge = document.getElementById("notificationBadge");
     if (badge) {
-        const count = items.length;
-        if (count > 0) {
-            badge.textContent = count;
+        if (unreadCount > 0) {
+            badge.textContent = unreadCount > 99 ? "99+" : String(unreadCount);
             badge.style.display = "flex";
         } else {
             badge.style.display = "none";
@@ -792,7 +878,11 @@ if (!window.__adminReplenishmentListenerBound) {
     window.__adminReplenishmentListenerBound = true;
     window.addEventListener("pos:replenishment", event => {
         const notification = event.detail;
-        if (!notification?.id || realtimeReplenishmentNotifications.some(item => item.id === notification.id)) return;
+        if (!notification?.id) return;
+        const entityKey = replenishmentEntityKey(notification);
+        realtimeReplenishmentNotifications = realtimeReplenishmentNotifications.filter(
+            item => replenishmentEntityKey(item) !== entityKey
+        );
         realtimeReplenishmentNotifications.unshift(notification);
         realtimeReplenishmentNotifications = realtimeReplenishmentNotifications.slice(0, 10);
         renderNotifications();

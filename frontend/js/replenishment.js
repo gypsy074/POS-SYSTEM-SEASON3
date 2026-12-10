@@ -61,7 +61,10 @@
                 throw new Error(payload?.error || "Could not load saved replenishment alerts.");
             }
             const alerts = await response.json();
-            (Array.isArray(alerts) ? alerts : []).forEach(alert => dispatchAlert(alert, true));
+            (Array.isArray(alerts) ? alerts : [])
+                .slice()
+                .sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0))
+                .forEach(alert => dispatchAlert(alert, true));
         } catch (error) {
             console.error("Saved replenishment alerts are unavailable:", error);
         }

@@ -334,6 +334,15 @@ const replenishmentAlertSchema = new mongoose.Schema({
 });
 const ReplenishmentAlert = mongoose.model('ReplenishmentAlert', replenishmentAlertSchema);
 
+const notificationReadSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    notificationKey: { type: String, required: true, maxlength: 200 },
+    readAt: { type: Date, default: Date.now }
+});
+notificationReadSchema.index({ userId: 1, notificationKey: 1 }, { unique: true });
+notificationReadSchema.index({ readAt: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 });
+const NotificationRead = mongoose.model('NotificationRead', notificationReadSchema);
+
 // --- Food Waste Schema Configuration ---
 const wasteSchema = new mongoose.Schema({
     productName: { type: String, required: true, trim: true },
@@ -823,13 +832,16 @@ async function ensureInventoryBatchCoverage(item) {
     return batches;
 }
 
-async function usableInventoryQuantity(item) {
-    const batches = await ensureInventoryBatchCoverage(item);
+function usableQuantityFromBatches(item, batches) {
     if (!batches.length) return Math.max(0, Number(item.stock) || 0);
     return batches.reduce((total, batch) =>
         total + (batch.classification === 'Good / Usable Stock' && isBatchUsable(batch)
             ? Number(batch.remainingQuantity) || 0
             : 0), 0);
+}
+
+async function usableInventoryQuantity(item) {
+    return usableQuantityFromBatches(item, await ensureInventoryBatchCoverage(item));
 }
 
 async function refreshInventoryStock(item) {
@@ -1675,6 +1687,45 @@ app.get('/api/notifications', authRequired(), async (req, res) => {
         const alerts = await ReplenishmentAlert.find({}).sort({ timestamp: -1 }).limit(limit).lean();
         res.set('Cache-Control', 'no-store');
         res.json(Array.isArray(alerts) ? alerts : []);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/notifications/read-state', authRequired(), async (req, res) => {
+    try {
+        const reads = await NotificationRead.find({ userId: req.user.id })
+            .select('notificationKey -_id')
+            .lean();
+        res.set('Cache-Control', 'no-store');
+        res.json(reads.map(read => read.notificationKey));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/notifications/read-state', authRequired(), async (req, res) => {
+    try {
+        if (!Array.isArray(req.body?.keys) || req.body.keys.length > 100) {
+            return res.status(400).json({ error: 'Provide up to 100 notification keys.' });
+        }
+        if (req.body.keys.some(key => typeof key !== 'string')) {
+            return res.status(400).json({ error: 'Notification keys must be strings.' });
+        }
+        const keys = [...new Set(req.body.keys.map(key => key.trim()))];
+        if (keys.some(key => !key || key.length > 200)) {
+            return res.status(400).json({ error: 'Notification keys must be 1 to 200 characters.' });
+        }
+        if (keys.length) {
+            await NotificationRead.bulkWrite(keys.map(notificationKey => ({
+                updateOne: {
+                    filter: { userId: req.user.id, notificationKey },
+                    update: { $set: { readAt: new Date() } },
+                    upsert: true
+                }
+            })), { ordered: false });
+        }
+        res.json({ success: true, read: keys.length });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -2738,9 +2789,14 @@ app.get('/api/inventory', authRequired(), async (req, res) => {
     try {
         const items = await InventoryItem.find({});
         const result = await Promise.all(items.map(async item => {
-            await refreshInventoryStock(item);
             const batches = sortInventoryBatches(await InventoryBatch.find({ itemId: String(item._id) }), item);
-            return { ...item.toObject(), batches };
+            const stock = usableQuantityFromBatches(item, batches);
+            return {
+                ...item.toObject(),
+                stock,
+                status: stock > 0 ? 'Available' : 'Sold Out',
+                batches
+            };
         }));
         res.json(result);
     } catch (err) { res.status(500).json({ error: err.message }); }

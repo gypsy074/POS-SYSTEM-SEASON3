@@ -1196,8 +1196,63 @@ let cashierNotificationState = {
     pendingNewIds: new Set(),
     replenishmentNotifications: [],
     initialized: false,
-    lastLowStockCount: 0
+    lastLowStockCount: 0,
+    readKeys: new Set(),
+    readStateLoaded: false,
+    readStatePromise: null
 };
+
+function cashierReplenishmentEntityKey(notification) {
+    const itemId = notification.itemId || notification.inventoryId || notification.productId || notification.id;
+    return `replenishment-item:${notification.itemKind || (notification.inventoryId ? "Inventory" : "Menu")}:${itemId}`;
+}
+
+function loadCashierNotificationReadState() {
+    const state = cashierNotificationState;
+    if (state.readStateLoaded || state.readStatePromise) return;
+    state.readStatePromise = apiFetch("/api/notifications/read-state")
+        .then(async response => {
+            if (!response.ok) throw new Error(`Failed to load notification read state (HTTP ${response.status}).`);
+            const keys = await response.json();
+            if (!Array.isArray(keys)) throw new Error("Notification read state was not a list.");
+            keys.forEach(key => state.readKeys.add(key));
+        })
+        .catch(err => {
+            console.error("Cashier notification read state load error:", err);
+            showToast("Couldn't load notification read status. Notifications are shown as unread.", "warning");
+        })
+        .finally(() => {
+            state.readStateLoaded = true;
+            state.readStatePromise = null;
+            syncCashierNotifications();
+        });
+}
+
+async function markCashierNotificationsRead(keys) {
+    const state = cashierNotificationState;
+    const uniqueKeys = [...new Set(keys.filter(Boolean))];
+    if (!uniqueKeys.length) return;
+    try {
+        for (let index = 0; index < uniqueKeys.length; index += 100) {
+            const batch = uniqueKeys.slice(index, index + 100);
+            const response = await apiFetch("/api/notifications/read-state", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ keys: batch })
+            });
+            if (!response.ok) {
+                const payload = await response.json().catch(() => null);
+                throw new Error(payload?.error || `Failed to save notification read status (HTTP ${response.status}).`);
+            }
+            batch.forEach(key => state.readKeys.add(key));
+        }
+        syncCashierNotifications();
+    } catch (err) {
+        console.error("Cashier notification read state save error:", err);
+        syncCashierNotifications();
+        showToast("Couldn't save notification read status. Please try again.", "error");
+    }
+}
 
 function restoreSeenProductIds() {
     try {
@@ -1219,6 +1274,7 @@ function saveSeenProductIds() {
 
 function syncCashierNotifications() {
     const state = cashierNotificationState;
+    if (!state.readStateLoaded) loadCashierNotificationReadState();
     const seenIds = state.initialized ? state.seenIds : restoreSeenProductIds();
     const currentIds = new Set(allProducts.map(product => product._id));
 
@@ -1249,7 +1305,6 @@ function syncCashierNotifications() {
     saveSeenProductIds();
 
     renderCashierNotificationPanel(lowStockItems, newItems);
-    updateCashierNotificationBadge(lowStockItems.length + newItems.length + state.replenishmentNotifications.length);
 }
 
 function renderCashierNotificationPanel(lowStockItems, newItems) {
@@ -1264,7 +1319,10 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         const stock = productStock(product);
         const soldOut = isCashierNotificationSoldOut(product, stock);
         entries.push({
+            key: `menu-stock:${product._id}:${soldOut ? "out" : "low"}`,
+            entityKey: `replenishment-item:Menu:${product._id}`,
             productId: product._id,
+            criticalActive: soldOut,
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
@@ -1274,6 +1332,7 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
 
     newItems.forEach(product => {
         entries.push({
+            key: `new-product:${product._id}`,
             productId: product._id,
             cls: "notification-item-success",
             icon: "fa-circle-plus",
@@ -1283,7 +1342,9 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
     });
 
     cashierNotificationState.replenishmentNotifications.forEach(notification => {
-        entries.unshift({
+        entries.push({
+            key: `replenishment:${notification.id}`,
+            entityKey: cashierReplenishmentEntityKey(notification),
             eventId: notification.id,
             productId: notification.productId,
             inventoryId: notification.inventoryId || notification.itemId,
@@ -1294,38 +1355,66 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         });
     });
 
-    panel.innerHTML = entries.length
-        ? entries.map(entry => `
-            <div class="notification-alert-row">
-                <button type="button" class="notification-item ${entry.cls}" ${entry.productId ? `data-product-id="${escapeHtml(entry.productId)}"` : ""}
+    const seenKeys = new Set();
+    const uniqueEntries = entries.filter(entry => {
+        const identity = entry.entityKey || entry.key;
+        if (!entry.key || seenKeys.has(identity)) return false;
+        seenKeys.add(identity);
+        return true;
+    });
+    const unreadCount = uniqueEntries.filter(entry => !cashierNotificationState.readKeys.has(entry.key)).length;
+    panel.innerHTML = `
+        <div class="notification-panel-header">
+            <strong>Notifications <span>${unreadCount} unread</span></strong>
+        </div>
+        ${uniqueEntries.length
+        ? uniqueEntries.map(entry => {
+            const isRead = cashierNotificationState.readKeys.has(entry.key);
+            return `
+            <div class="notification-alert-row${isRead ? " is-read" : " is-unread"}${entry.criticalActive ? " is-active" : ""}">
+                <button type="button" class="notification-item ${entry.cls}" data-notification-key="${escapeHtml(entry.key)}" ${entry.productId ? `data-product-id="${escapeHtml(entry.productId)}"` : ""}
                     ${entry.inventoryId ? `data-inventory-id="${escapeHtml(entry.inventoryId)}"` : ""}
                     ${entry.eventId ? `data-replenishment-event-id="${escapeHtml(entry.eventId)}"` : ""}
-                    aria-label="${escapeHtml(entry.title)}">
+                    aria-label="${escapeHtml(entry.title)}${isRead ? ", read" : ", unread"}">
                     <i class="fa-solid ${entry.icon}"></i>
                     <div><strong>${escapeHtml(entry.title)}</strong><span>${escapeHtml(entry.sub)}</span></div>
                 </button>
-                ${entry.inventoryId ? `<a class="notification-replenish-action" href="../ADMIN/admin.html?focusInventory=${encodeURIComponent(entry.inventoryId)}&amp;receiveStock=1">Replenish</a>` : ""}
+                ${entry.inventoryId ? `<a class="notification-replenish-action" data-notification-key="${escapeHtml(entry.key)}" href="../ADMIN/admin.html?focusInventory=${encodeURIComponent(entry.inventoryId)}&amp;receiveStock=1">Replenish</a>` : ""}
             </div>
-        `).join("")
+        `;
+        }).join("")
         : `<div class="notification-item">
                 <i class="fa-solid fa-circle-check"></i>
                 <div>
                     <strong>All clear</strong>
                     <span>No low-stock alerts right now</span>
                 </div>
-            </div>`;
+            </div>`}`;
     window.syncDesktopAlertPermissionUi?.(panel);
+    updateCashierNotificationBadge(unreadCount);
 
     if (!panel.dataset.notificationActionsBound) {
         panel.dataset.notificationActionsBound = "true";
-        panel.addEventListener("click", event => {
-            const notification = event.target.closest(".notification-item[data-product-id]");
+        panel.addEventListener("click", async event => {
+            const replenishLink = event.target.closest("a[data-notification-key]");
+            if (replenishLink) {
+                event.preventDefault();
+                await markCashierNotificationsRead([replenishLink.dataset.notificationKey]);
+                window.location.href = replenishLink.href;
+                return;
+            }
+            const notification = event.target.closest(".notification-item[data-product-id], .notification-item[data-inventory-id]");
             if (!notification) return;
+            await markCashierNotificationsRead([notification.dataset.notificationKey]);
             if (notification.dataset.replenishmentEventId) {
                 cashierNotificationState.replenishmentNotifications =
                     cashierNotificationState.replenishmentNotifications.filter(item =>
                         String(item.id) !== notification.dataset.replenishmentEventId
                     );
+            }
+            if (notification.dataset.inventoryId) {
+                window.location.href = `../ADMIN/admin.html?focusInventory=${encodeURIComponent(notification.dataset.inventoryId)}&receiveStock=1`;
+                return;
             }
             const product = allProducts.find(item => String(item._id) === notification.dataset.productId);
             if (!product) return;
@@ -1377,7 +1466,12 @@ function updateCashierNotificationBadge(count) {
 
 window.addEventListener("pos:replenishment", event => {
     const notification = event.detail;
-    if (!notification?.id || cashierNotificationState.replenishmentNotifications.some(item => item.id === notification.id)) return;
+    if (!notification?.id) return;
+    const entityKey = cashierReplenishmentEntityKey(notification);
+    cashierNotificationState.replenishmentNotifications =
+        cashierNotificationState.replenishmentNotifications.filter(item =>
+            cashierReplenishmentEntityKey(item) !== entityKey
+        );
     cashierNotificationState.replenishmentNotifications.unshift(notification);
     cashierNotificationState.replenishmentNotifications =
         cashierNotificationState.replenishmentNotifications.slice(0, 10);
@@ -1386,12 +1480,7 @@ window.addEventListener("pos:replenishment", event => {
 
 function dismissSeenNotifications(productId) {
     if (productId) cashierNotificationState.pendingNewIds.delete(String(productId));
-    const lowStockItems = allProducts.filter(product => productIsLowStock(product) || productIsSoldOut(product));
-    const newItems = allProducts.filter(product => cashierNotificationState.pendingNewIds.has(String(product._id)));
-    renderCashierNotificationPanel(lowStockItems, newItems);
-    updateCashierNotificationBadge(
-        lowStockItems.length + newItems.length + cashierNotificationState.replenishmentNotifications.length
-    );
+    syncCashierNotifications();
 }
 
 /* ==========================================================================

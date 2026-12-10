@@ -14,17 +14,12 @@ let inventoryPage = 1;
 let pendingInventoryNotificationId = "";
 let inventoryAuditOnly = false;
 
-function inventoryDateInputValue(date = new Date()) {
-    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-function prepareInventoryNotification(itemId) {
-    pendingInventoryNotificationId = String(itemId);
+function resetInventoryFilters() {
     inventorySearch = "";
     inventoryFilterCategory = "";
     inventoryFilterStatus = "";
     inventoryAuditOnly = false;
-    document.querySelector('#inventory-view .admin-subtab[data-subtab="items"]')?.click();
+
     const searchInput = document.getElementById("invSearch");
     const categorySelect = document.getElementById("invFilterCategory");
     const statusSelect = document.getElementById("invFilterStatus");
@@ -33,6 +28,16 @@ function prepareInventoryNotification(itemId) {
     if (categorySelect) categorySelect.value = "";
     if (statusSelect) statusSelect.value = "";
     if (categoryLabel) categoryLabel.textContent = "All Categories";
+}
+
+function inventoryDateInputValue(date = new Date()) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function prepareInventoryNotification(itemId) {
+    pendingInventoryNotificationId = String(itemId);
+    resetInventoryFilters();
+    document.querySelector('#inventory-view .admin-subtab[data-subtab="items"]')?.click();
 }
 
 // ── Setup ──────────────────────────────────────────────────────────────────
@@ -769,11 +774,31 @@ async function addInventoryItem() {
         });
 
         if (response.ok) {
-            showToast("Inventory item added successfully!");
+            const createdItem = await response.json();
+            if (!createdItem?._id) throw new Error("The server did not return the saved supply item.");
+
+            resetInventoryFilters();
+            inventoryPage = 1;
+            document.querySelector('#inventory-view .admin-subtab[data-subtab="items"]')?.click();
+            const refreshed = await loadLiveInventoryData();
+            const foundInInventory = allInventory.some(item => String(item._id) === String(createdItem._id));
+            if (!foundInInventory) {
+                const visibleItem = {
+                    ...createdItem,
+                    batches: createdItem.batch ? [createdItem.batch] : (createdItem.batches || [])
+                };
+                allInventory = [visibleItem, ...allInventory.filter(item => String(item._id) !== String(createdItem._id))];
+                populateInventoryLinkSelect();
+                renderInventoryTable(allInventory);
+            }
+
             clearInventoryForm();
             closeInventoryModal();
-            loadLiveInventoryData();
             if (typeof loadLiveMenuData === "function") loadLiveMenuData();
+            showToast(refreshed && foundInInventory
+                ? "Inventory item added successfully!"
+                : "Supply item saved, but the list could not be refreshed. The saved item is shown; reload if it disappears.",
+            refreshed && foundInInventory ? "success" : "warning");
             return;
         }
 
@@ -781,7 +806,7 @@ async function addInventoryItem() {
         throw new Error(errorPayload?.error || "Failed to create inventory item.");
     } catch (err) {
         console.error("❌ Inventory creation pipeline error:", err);
-        showToast("Failed to save inventory item to database server.", "error");
+        showToast(`Failed to save supply item: ${err.message || "Please try again."}`, "error");
     }
 }
 
@@ -935,14 +960,17 @@ async function deleteInventoryItem() {
 async function loadLiveInventoryData() {
     try {
         const response = await apiFetch("/api/inventory");
-        if (!response.ok) throw new Error("Failed to fetch inventory list");
+        if (!response.ok) throw new Error(`Failed to fetch inventory list (HTTP ${response.status}).`);
 
         const items = await response.json();
+        if (!Array.isArray(items)) throw new Error("The inventory response was not a list.");
         allInventory = items;
         populateInventoryLinkSelect();
         renderInventoryTable(items);
+        return true;
     } catch (err) {
         console.error("❌ Inventory data load error:", err);
+        return false;
     }
 }
 
@@ -1026,6 +1054,8 @@ function renderInventoryTable(items) {
         if (statsEls.expired) statsEls.expired.textContent = String(expiredCount);
     }
 
+    renderInventorySummary(items || []);
+
     if (!filtered.length) {
         tbody.innerHTML = `
             <tr>
@@ -1083,12 +1113,12 @@ function renderInventoryTable(items) {
             return product ? String(product.name || "Linked") : "Linked item";
         });
         const visibleLinkedBadges = linkedNames.slice(0, 2).map(name =>
-            `<span class="inv-link-badge" title="Linked to: ${escapeHtml(name)}"><i class="fas fa-link"></i> ${escapeHtml(name)}</span>`
+            `<span class="inv-link-badge" title="Linked to: ${escapeHtml(name)}"><i class="fas fa-link"></i><span class="inv-link-badge-name">${escapeHtml(name)}</span></span>`
         ).join(" ");
         const remainingLinked = Math.max(0, linkedNames.length - 2);
         const linkedBadges = linkedNames.length
             ? `<div class="inv-linked-badges">${visibleLinkedBadges}<span class="inv-link-badge inv-link-badge-extra">${linkedNames.slice(2).map(name =>
-                `<span title="Linked to: ${escapeHtml(name)}"><i class="fas fa-link"></i> ${escapeHtml(name)}</span>`
+                `<span title="Linked to: ${escapeHtml(name)}"><i class="fas fa-link"></i><span class="inv-link-badge-name">${escapeHtml(name)}</span></span>`
             ).join("")}</span>${remainingLinked ? `<button type="button" class="inv-linked-more" data-linked-toggle data-linked-more="${remainingLinked}" aria-expanded="false">+${remainingLinked} more</button>` : ""}</div>`
             : '<span class="inv-standalone-badge">Standalone</span>';
         const healthStatus = getInventoryHealthStatus(item);
@@ -1119,12 +1149,14 @@ function renderInventoryTable(items) {
             <td>${linkedBadges}</td>
             <td><span class="inventory-health-${statusClass}">${escapeHtml(healthStatus)}</span></td>
             <td>
+                <div class="inventory-row-actions">
                 <button type="button" class="restock-btn" data-restock-id="${item._id}" data-restock-type="inventory"
                     title="Inspect and receive a delivery">Receive</button>
                 <button type="button" class="transfer-kitchen-btn" data-transfer-kitchen-id="${escapeHtml(item._id)}"
                     title="Transfer main inventory stock to the kitchen">Transfer to Kitchen</button>
                 <button type="button" class="loss-btn" data-loss-id="${item._id}"
                     title="Report loss or adjust batch stock">Report Loss / Adjust Stock</button>
+                </div>
             </td>
         </tr>`;
     }).join("");
@@ -1138,4 +1170,59 @@ function renderInventoryTable(items) {
         pendingInventoryNotificationId = "";
         if (targetRow) targetRow.scrollIntoView({ block: "center", behavior: "smooth" });
     }
+}
+
+function renderInventorySummary(items) {
+    const container = document.getElementById("inventorySummaryContent");
+    if (!container) return;
+
+    if (!items.length) {
+        container.innerHTML = '<div class="inventory-summary-empty">No supply items yet. Add an item to see its stock summary.</div>';
+        return;
+    }
+
+    const categories = new Map();
+    items.forEach(item => {
+        const category = String(item.category || "").trim() || "Uncategorized";
+        const unit = String(item.unit || "pcs");
+        const quantity = Math.max(0, Number(item.stock) || 0) + Math.max(0, Number(item.kitchenStock) || 0);
+        const summary = categories.get(category) || { name: category, items: 0, units: new Map(), value: 0, attention: 0 };
+        summary.items += 1;
+        summary.units.set(unit, (summary.units.get(unit) || 0) + quantity);
+        summary.value += Number(item.price || 0) * quantity;
+        if (getInventoryHealthStatus(item) !== "Fresh / In Stock") summary.attention += 1;
+        categories.set(category, summary);
+    });
+
+    const rows = [...categories.values()]
+        .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name))
+        .map(category => {
+            const usableStock = [...category.units.entries()]
+                .map(([unit, quantity]) => `${quantity.toLocaleString()} ${escapeHtml(unit)}`)
+                .join(" · ");
+            return `
+            <tr>
+                <td>${escapeHtml(category.name)}</td>
+                <td>${category.items}</td>
+                <td>${usableStock}</td>
+                <td>₱${category.value.toFixed(2)}</td>
+                <td>${category.attention}</td>
+            </tr>`;
+        })
+        .join("");
+
+    container.innerHTML = `
+        <div class="inventory-summary-heading">
+            <div>
+                <h3>Stock by Category</h3>
+                <span>Counts include usable inventory and kitchen stock.</span>
+            </div>
+            <span class="inventory-summary-total">${categories.size} categor${categories.size === 1 ? "y" : "ies"}</span>
+        </div>
+        <div class="inventory-summary-table-wrap">
+            <table class="design-table inventory-summary-table">
+            <thead><tr><th>Category</th><th>Items</th><th>Usable Stock</th><th>Stock Value</th><th>Needs Attention</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
 }

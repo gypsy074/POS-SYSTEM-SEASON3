@@ -10,7 +10,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS" />
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png" />
     <link rel="stylesheet" href="/js/pwa.css?v=5" />
-    <link rel="stylesheet" href="admin.css?v=49" />
+    <link rel="stylesheet" href="admin.css?v=68" />
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link
       rel="stylesheet"
@@ -916,6 +916,7 @@
                   <strong id="invStatExpired">0</strong></span
                 >
               </div>
+              <div id="inventorySummaryContent" class="inventory-summary-content" data-subtab-views="summary"></div>
               <div class="inventory-items-view" data-subtab-views="overview items audit">
               <div class="inventory-filter-row">
                 <input
@@ -1355,11 +1356,11 @@
             <section class="transactions-section" data-subtab-views="inventory">
               <div class="section-header"><i class="fas fa-boxes-stacked"></i> Inventory Item / Unit Reference</div>
               <p class="settings-hint">Inventory items are the live Inventory records. Units are standardized to g, mL, pcs, or packs.</p>
-              <div class="table-container"><table>
+              <div class="table-container reference-units-table"><table>
                 <thead><tr><th>Standard Unit</th><th>Use</th></tr></thead>
                 <tbody id="referenceUnitsBody"></tbody>
               </table></div>
-              <div class="table-container"><table>
+              <div class="table-container reference-inventory-table"><table>
                 <thead><tr><th>Inventory Item</th><th>Category</th><th>Unit</th><th>Status</th></tr></thead>
                 <tbody id="referenceInventoryItemsBody"></tbody>
               </table></div>
@@ -1654,7 +1655,7 @@
 
     <!-- Utilities -->
     <script src="js/api.js?v=2"></script>
-    <script src="../js/replenishment.js?v=2"></script>
+    <script src="../js/replenishment.js?v=3"></script>
     <script src="js/references.js?v=2"></script>
     <script src="js/toast.js"></script>
     <script src="js/confirm.js"></script>
@@ -1667,14 +1668,14 @@
     <script src="js/header.js?v=43"></script>
 
     <!-- Feature Modules -->
-    <script src="js/dashboard.js?v=58"></script>
+    <script src="js/dashboard.js?v=60"></script>
     <script src="js/returns.js?v=2"></script>
     <script src="js/sales-report.js?v=2"></script>
     <script src="js/insights.js?v=42"></script>
     <script src="js/menu.js?v=46"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
     <script src="js/users.js?v=45"></script>
-    <script src="js/inventory.js?v=50"></script>
+    <script src="js/inventory.js?v=55"></script>
     <script src="js/restock.js?v=4"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=2"></script>

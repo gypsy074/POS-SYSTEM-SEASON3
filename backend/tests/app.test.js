@@ -72,6 +72,36 @@ afterAll(async () => {
 }, 120000);
 
 describe('Notification stream', () => {
+    test('stores read notification keys per authenticated user', async () => {
+        const adminRead = await request(app)
+            .post('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ keys: ['low-stock:supply-1', 'low-stock:supply-1'] });
+        expect(adminRead.status).toBe(200);
+        expect(adminRead.body.read).toBe(1);
+
+        const adminState = await request(app)
+            .get('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(adminState.status).toBe(200);
+        expect(adminState.body).toContain('low-stock:supply-1');
+
+        const cashierState = await request(app)
+            .get('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${cashierToken}`);
+        expect(cashierState.status).toBe(200);
+        expect(cashierState.body).not.toContain('low-stock:supply-1');
+    });
+
+    test('rejects malformed notification read state', async () => {
+        const response = await request(app)
+            .post('/api/notifications/read-state')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ keys: [''] });
+        expect(response.status).toBe(400);
+        expect(response.body.error).toMatch(/Notification keys/);
+    });
+
     test('requires authentication and accepts the EventSource query token', async () => {
         const unauthorized = await request(app).get('/api/notifications/stream');
         expect(unauthorized.status).toBe(401);
@@ -910,6 +940,53 @@ describe('Waste & stock', () => {
 });
 
 describe('Inventory batches and receiving', () => {
+    test('new supply items appear in the inventory list', async () => {
+        const created = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ productName: 'TestVisibleSupply', category: 'Test Supplies', price: 20, stock: 0 });
+
+        expect(created.status).toBe(201);
+
+        const inventory = await request(app)
+            .get('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`);
+
+        expect(inventory.status).toBe(200);
+        expect(inventory.body).toEqual(expect.arrayContaining([
+            expect.objectContaining({
+                _id: created.body._id,
+                productName: 'TestVisibleSupply'
+            })
+        ]));
+    });
+
+    test('inventory reads do not fail if an item is deleted after the initial query', async () => {
+        const supply = await createSupply('TestDeletedDuringInventoryRead');
+        const InventoryItem = mongoose.model('InventoryItem');
+        const originalFind = InventoryItem.find;
+        let deletedDuringRead = false;
+
+        InventoryItem.find = async function (...args) {
+            const items = await originalFind.apply(this, args);
+            if (!deletedDuringRead && items.some(item => String(item._id) === String(supply._id))) {
+                deletedDuringRead = true;
+                await InventoryItem.collection.deleteOne({ _id: supply._id });
+            }
+            return items;
+        };
+
+        try {
+            const response = await request(app)
+                .get('/api/inventory')
+                .set('Authorization', `Bearer ${adminToken}`);
+            expect(response.status).toBe(200);
+            expect(deletedDuringRead).toBe(true);
+        } finally {
+            InventoryItem.find = originalFind;
+        }
+    });
+
     test('inventory loss quantities reject fractional units', async () => {
         const supply = await createSupply('TestWholeNumberLoss');
         const response = await request(app)

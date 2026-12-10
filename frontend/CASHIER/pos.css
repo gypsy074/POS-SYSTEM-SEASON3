@@ -1585,6 +1585,46 @@ qty-pill {
   padding: 4px;
 }
 
+.notification-panel-header {
+  position: sticky;
+  top: -8px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: -8px -8px 4px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(120, 94, 68, 0.18);
+  background: #fff;
+}
+
+.notification-panel-header strong {
+  font-size: 0.82rem;
+}
+
+.notification-panel-header strong span {
+  margin-left: 4px;
+  color: #777;
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.notification-alert-row.is-unread {
+  border-left: 3px solid #c65a32;
+  background: rgba(198, 90, 50, 0.055);
+}
+
+.notification-alert-row.is-read {
+  opacity: 0.72;
+}
+
+.notification-alert-row.is-active {
+  border-left: 3px solid #c65a32;
+  background: rgba(198, 90, 50, 0.055);
+  opacity: 1;
+}
+
 .notification-alert-row .notification-item {
   flex: 1 1 auto;
   min-width: 0;
@@ -3856,6 +3896,22 @@ body.dark .notification-dropdown,
 body.dark .profile-dropdown {
   background: #2a251f;
   border-color: #4a4036;
+}
+body.dark .notification-panel-header {
+  border-color: #4a4036;
+  background: #2a251f;
+  color: var(--text-dark);
+}
+body.dark .notification-panel-header strong span {
+  color: var(--text-muted);
+}
+body.dark .notification-alert-row.is-unread {
+  border-left-color: #e88457;
+  background: rgba(232, 132, 87, 0.09);
+}
+body.dark .notification-alert-row.is-active {
+  border-left-color: #e88457;
+  background: rgba(232, 132, 87, 0.09);
 }
 body.dark .notification-item:hover,
 body.dark .profile-dropdown-item:hover {
