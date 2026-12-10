@@ -1183,7 +1183,8 @@ button.notification-item:focus-visible {
   min-width: 0;
 }
 
-.senior-discount-fields input {
+.senior-discount-fields input,
+.senior-discount-fields textarea {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -1195,6 +1196,7 @@ button.notification-item:focus-visible {
   font: inherit;
   font-size: 0.8rem;
   outline-color: var(--accent-brown);
+  resize: vertical;
 }
 
 /*6. Interactive Shopping Cart Rows*/
@@ -3353,12 +3355,18 @@ body.dark .waste-log-form select,
 body.dark .waste-log-form textarea,
 body.dark .history-search-wrap input,
 body.dark .senior-discount-panel input,
+body.dark .senior-discount-panel textarea,
 body.dark .senior-discount-panel select,
 body.dark .calc-modal-card input,
 body.dark .gcash-ref-field input {
   background: #241f1a;
   border-color: #4a4036;
   color: var(--text-dark);
+}
+
+body.dark .senior-discount-panel textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 body.dark .gcash-ref-field label {

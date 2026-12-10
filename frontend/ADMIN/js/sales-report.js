@@ -10,6 +10,11 @@ function salesReportMoney(value) {
     return `₱${Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function formatSalesReportDate(dateStamp) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStamp || ""));
+    return match ? `${match[3]}/${match[2]}/${match[1]}` : String(dateStamp || "");
+}
+
 function setupSalesTargetReport() {
     const targetDate = document.getElementById("salesTargetDate");
     const reportFrom = document.getElementById("salesReportFrom");
@@ -132,7 +137,7 @@ function renderSalesTargetReport() {
     }
     body.innerHTML = salesTargetReportRows.map(row => `
         <tr>
-            <td>${escapeHtml(row.date)}</td>
+            <td>${escapeHtml(formatSalesReportDate(row.date))}</td>
             <td>${salesReportMoney(row.targetSales)}</td>
             <td>${salesReportMoney(row.grossSales)}</td>
             <td>${salesReportMoney(row.voidsAndRefunds)}</td>
@@ -161,7 +166,7 @@ function renderSalesTargetSummary(row) {
         targetEl.textContent = netEl.textContent = achievementEl.textContent = wasteEl.textContent = "—";
         return;
     }
-    dateEl.textContent = `Daily summary · ${row.date}`;
+    dateEl.textContent = `Daily summary · ${formatSalesReportDate(row.date)}`;
     targetEl.textContent = Number(row.targetSales) > 0 ? salesReportMoney(row.targetSales) : "No target";
     netEl.textContent = salesReportMoney(row.netSales);
     achievementEl.textContent = row.achievementPercent == null

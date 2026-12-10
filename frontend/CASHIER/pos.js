@@ -2252,7 +2252,7 @@ function setupQuickTenderChips() {
                 return;
             }
             if (chip.dataset.amount === "exact") {
-                const total = cart.reduce((sum, item) => sum + (Number(item.price || 0) * item.quantity), 0);
+                const total = cartOrderTotal();
                 input.value = total > 0 ? total.toFixed(2) : "";
             } else {
                 input.value = chip.dataset.amount;
