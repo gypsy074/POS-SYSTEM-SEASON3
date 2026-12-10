@@ -55,15 +55,62 @@ function prepareMenuProductNotification(productId) {
     if (availability) availability.value = "";
 }
 
-function getMenuAvailability(product) {
+function getMenuStockStatus(product, inventory = null) {
+    const inventoryItems = inventory || (typeof allInventory !== "undefined" ? allInventory : []);
+    const linkedSupplies = (inventoryItems || []).filter(item => {
+        const linkedIds = Array.isArray(item.menuProductIds) ? item.menuProductIds.map(String) : [];
+        if (item.menuProductId) linkedIds.push(String(item.menuProductId));
+        return linkedIds.includes(String(product._id));
+    });
+    if (linkedSupplies.length && typeof computeMenuStockStatus === "function") {
+        const supplyStatuses = linkedSupplies.map(item => {
+            const usableSupply = Number(item.stock || 0) + Number(item.kitchenStock || 0);
+            const threshold = Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? 0);
+            const storedMax = Number(item.maxStock);
+            const maxStock = Number.isFinite(storedMax) && storedMax > 0
+                ? storedMax
+                : Math.max(usableSupply, threshold * 4, 1);
+            return computeMenuStockStatus(
+                item.stock,
+                item.kitchenStock,
+                maxStock,
+                item.unitsPerSale,
+                threshold
+            );
+        });
+        const saleableServings = Math.max(0, Math.min(...supplyStatuses.map(status => status.saleableServings)));
+        const status = supplyStatuses.some(result => result.status === "Out of Stock")
+            ? "Out of Stock"
+            : supplyStatuses.some(result => result.status === "Low Stock")
+                ? "Low Stock"
+                : "Fresh / In Stock";
+        return { status, saleableServings };
+    }
+
     const stock = Number(product.stock ?? 0);
-    if (String(product.status || "").toLowerCase() === "out of stock" || stock <= 0) {
-        return "out-of-stock";
+    if (typeof computeMenuStockStatus === "function") {
+        const result = computeMenuStockStatus(
+            stock,
+            0,
+            product.maxStock,
+            1,
+            product.lowStockThreshold ?? 0
+        );
+        return { status: result.status, saleableServings: result.saleableServings };
     }
-    if (stock <= Number(product.lowStockThreshold ?? 10)) {
-        return "low-stock";
-    }
-    return "available";
+    return {
+        status: stock <= 0 ? "Out of Stock"
+            : stock <= Number(product.lowStockThreshold ?? 10) ? "Low Stock"
+                : "Fresh / In Stock",
+        saleableServings: stock
+    };
+}
+
+function getMenuAvailability(product) {
+    const status = getMenuStockStatus(product).status;
+    return status === "Out of Stock" ? "out-of-stock"
+        : status === "Low Stock" ? "low-stock"
+            : "available";
 }
 let menuPage = 1;
 
@@ -686,11 +733,11 @@ function renderMenuTable(products) {
         const linkedBadge = linkedInv.length
             ? `<span class="inv-link-badge" title="Linked to supplies: ${linkedInv.map(i => escapeHtml(i.productName)).join(', ')}" style="margin-left: 6px; font-size: 0.72rem; padding: 2px 6px;"><i class="fas fa-link"></i> Linked</span>`
             : "";
-        const availability = getMenuAvailability(product);
-        const stockLabel = availability === "out-of-stock" ? "Out of Stock"
-            : availability === "low-stock" ? "Low Stock"
-                : "Available";
-        const stock = Number(product.stock ?? 0);
+        const stockStatus = getMenuStockStatus(product, invList);
+        const availability = stockStatus.status === "Out of Stock" ? "out-of-stock"
+            : stockStatus.status === "Low Stock" ? "low-stock" : "available";
+        const stockLabel = stockStatus.status;
+        const stock = stockStatus.saleableServings;
         const isNotificationTarget = String(product._id) === pendingMenuNotificationProductId;
 
         return `

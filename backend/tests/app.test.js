@@ -987,6 +987,130 @@ describe('Inventory batches and receiving', () => {
         }
     });
 
+    test('inventory capacity validation requires Max above Min and Min at least Units per Sale', async () => {
+        const base = {
+            productName: 'TestCapacityValidation',
+            category: 'Test Supplies',
+            price: 20,
+            stock: 8
+        };
+        const maxNotAboveMin = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ ...base, maxStock: 5, lowStockThreshold: 5, unitsPerSale: 1 });
+        expect(maxNotAboveMin.status).toBe(400);
+        expect(maxNotAboveMin.body.error).toMatch(/Max.*greater than.*Min/);
+
+        const minBelowUnitsPerSale = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ ...base, maxStock: 20, lowStockThreshold: 2, unitsPerSale: 3 });
+        expect(minBelowUnitsPerSale.status).toBe(400);
+        expect(minBelowUnitsPerSale.body.error).toMatch(/Min.*at least Units per Sale/);
+    });
+
+    test('inventory edits change capacity without replacing current Main stock', async () => {
+        const created = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestCapacityEdit',
+                category: 'Test Supplies',
+                price: 20,
+                stock: 8,
+                maxStock: 20,
+                lowStockThreshold: 3,
+                unitsPerSale: 2
+            });
+        expect(created.status).toBe(201);
+        const updated = await request(app)
+            .put(`/api/inventory/${created.body._id}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: created.body.productName,
+                category: created.body.category,
+                price: created.body.price,
+                stock: 8,
+                maxStock: 30,
+                lowStockThreshold: 3,
+                unitsPerSale: 2
+            });
+        expect(updated.status).toBe(200);
+        expect(updated.body.stock).toBe(8);
+        expect(updated.body.maxStock).toBe(30);
+    });
+
+    test('linked menu stock and status derive from supply servings and Min threshold', async () => {
+        const product = await createProduct('TestDerivedMenuAvailability', 50, 20);
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestDerivedMenuSupply',
+                category: 'Test Supplies',
+                price: 20,
+                stock: 8,
+                maxStock: 20,
+                lowStockThreshold: 4,
+                unitsPerSale: 2,
+                menuProductIds: [product._id]
+            });
+        expect(supply.status).toBe(201);
+        let savedProduct = await getProductById(product._id);
+        expect(savedProduct.stock).toBe(4);
+        expect(savedProduct.status).toBe('Fresh / In Stock');
+
+        const reduced = await request(app)
+            .put(`/api/inventory/${supply.body._id}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: supply.body.productName,
+                category: supply.body.category,
+                price: supply.body.price,
+                stock: 4,
+                maxStock: 20,
+                lowStockThreshold: 4,
+                unitsPerSale: 2,
+                menuProductIds: [product._id]
+            });
+        expect(reduced.status).toBe(200);
+        savedProduct = await getProductById(product._id);
+        expect(savedProduct.stock).toBe(2);
+        expect(savedProduct.status).toBe('Low Stock');
+    });
+
+    test('receiving stock raises capacity only when total usable stock exceeds it', async () => {
+        const created = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestCapacityReceipt',
+                category: 'Test Supplies',
+                price: 20,
+                stock: 3,
+                maxStock: 5,
+                lowStockThreshold: 1,
+                unitsPerSale: 1
+            });
+        expect(created.status).toBe(201);
+
+        const withinCapacity = await request(app)
+            .post(`/api/inventory/${created.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 2, expirationDate: '2099-12-31' });
+        expect(withinCapacity.status).toBe(200);
+        expect(withinCapacity.body.stock).toBe(5);
+        expect(withinCapacity.body.maxStock).toBe(5);
+
+        const aboveCapacity = await request(app)
+            .post(`/api/inventory/${created.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 2, expirationDate: '2099-12-31' });
+        expect(aboveCapacity.status).toBe(200);
+        expect(aboveCapacity.body.stock).toBe(7);
+        expect(aboveCapacity.body.maxStock).toBe(7);
+    });
+
     test('inventory loss quantities reject fractional units', async () => {
         const supply = await createSupply('TestWholeNumberLoss');
         const response = await request(app)

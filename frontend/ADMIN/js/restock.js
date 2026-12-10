@@ -39,26 +39,6 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
                             <input type="number" class="restock-field" id="restockDefectiveQty" min="0" step="0.001" inputmode="decimal">
                         </div>
                         <div>
-                            <label class="restock-field-label" for="restockItemType">Item type</label>
-                            <select class="restock-field" id="restockItemType">
-                                <option value="Perishable">Perishable · FEFO</option>
-                                <option value="Non-Perishable">Non-Perishable · FIFO</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="restock-field-label" for="restockStorageLocation">Storage location</label>
-                            <select class="restock-field" id="restockStorageLocation">
-                                <option>Main Storage</option>
-                                <option>Chiller / Freezer</option>
-                                <option>Dry Pantry</option>
-                                <option>Kitchen Station</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="restock-field-label" for="restockBatchNumber">Batch / Lot number</label>
-                            <input type="text" class="restock-field" id="restockBatchNumber" maxlength="80">
-                        </div>
-                        <div>
                             <label class="restock-field-label" for="restockSupplierName">Supplier</label>
                             <input type="text" class="restock-field" id="restockSupplierName" maxlength="120">
                         </div>
@@ -71,12 +51,13 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
                             <input type="date" class="restock-field" id="restockExpirationDate">
                         </div>
                         <div>
-                            <label class="restock-field-label" for="restockUnitCost">Unit cost</label>
+                            <label class="restock-field-label" id="restockUnitCostLabel" for="restockUnitCost">Unit cost</label>
                             <input type="number" class="restock-field" id="restockUnitCost" min="0" step="0.01" inputmode="decimal">
+                            <small class="restock-field-help" id="restockUnitCostHelp">Prefilled with the latest recorded cost. Adjust it if supplier pricing has changed.</small>
                         </div>
                         <div class="restock-field-wide">
                             <label class="restock-field-label" for="restockRemarks">Remarks (optional)</label>
-                            <input type="text" class="restock-field" id="restockRemarks" maxlength="300" placeholder="Inspection notes">
+                            <input type="text" class="restock-field" id="restockRemarks" maxlength="300" placeholder="Restock notes">
                         </div>
                     </div>
                 </div>
@@ -88,11 +69,11 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
         document.body.appendChild(overlay);
     }
 
-    document.getElementById("restockModalTitle").textContent = type === "inventory" ? `Inspect delivery: ${label}` : `Restock ${label}`;
+    document.getElementById("restockModalTitle").textContent = `Restock ${label}`;
     document.getElementById("restockModalSub").textContent = type === "inventory"
-        ? "Only accepted good quantity enters usable stock. Delivery defects are logged for supplier return."
+        ? "Add good stock to inventory. Any defective quantity is recorded separately."
         : "Menu item — stock will be raised by the quantity below.";
-    document.getElementById("restockOkBtn").textContent = type === "inventory" ? "Record Inspection" : "Restock";
+    document.getElementById("restockOkBtn").textContent = "Restock";
 
     const qtyInput = document.getElementById("restockQty");
     const reasonInput = document.getElementById("restockReason");
@@ -108,14 +89,20 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
         document.getElementById("restockDefectiveQty").value = "";
         document.getElementById("restockPurchaseDate").value = restockDateInputValue();
         document.getElementById("restockExpirationDate").value = "";
-        document.getElementById("restockUnitCost").value = "";
         document.getElementById("restockRemarks").value = "";
-        document.getElementById("restockItemType").value = item?.itemType || "Perishable";
-        document.getElementById("restockStorageLocation").value = item?.storageLocation || "Main Storage";
-        document.getElementById("restockBatchNumber").value = "";
         document.getElementById("restockSupplierName").value = item?.supplierName || "";
-        document.getElementById("restockUnitCost").value = item?.price == null ? "" : String(item.price);
-        updateRestockExpiryAvailability();
+        const latestGoodBatch = (item?.batches || [])
+            .filter(batch => batch.classification === "Good / Usable Stock" && Number.isFinite(Number(batch.unitCost)))
+            .sort((a, b) => new Date(b.purchaseDate || 0) - new Date(a.purchaseDate || 0))[0];
+        const originalUnitCost = latestGoodBatch
+            ? Number(latestGoodBatch.unitCost)
+            : Number(item?.price);
+        document.getElementById("restockUnitCost").value = Number.isFinite(originalUnitCost)
+            ? String(originalUnitCost)
+            : "";
+        document.getElementById("restockUnitCostLabel").textContent =
+            `Unit cost per inventory unit (${item?.unit || "pcs"})`;
+        updateRestockExpiryAvailability(item);
     }
 
     restockRequest = { id, type, label, item };
@@ -149,9 +136,6 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
                 purchaseDate: document.getElementById("restockPurchaseDate").value,
                 expirationDate: document.getElementById("restockExpirationDate").value,
                 unitCost: unitCostValue === "" ? undefined : Number(unitCostValue),
-                itemType: document.getElementById("restockItemType").value,
-                storageLocation: document.getElementById("restockStorageLocation").value,
-                batchNumber: document.getElementById("restockBatchNumber").value.trim(),
                 supplierName: document.getElementById("restockSupplierName").value.trim(),
                 remarks: document.getElementById("restockRemarks").value.trim()
             };
@@ -174,17 +158,14 @@ function openRestockModal({ id, type, label, suggested, item = null }) {
     document.addEventListener("keydown", onKey);
     document.getElementById("restockOkBtn").onclick = submitRestock;
     document.getElementById("restockCancelBtn").onclick = close;
-    const itemTypeInput = document.getElementById("restockItemType");
-    if (itemTypeInput) itemTypeInput.onchange = updateRestockExpiryAvailability;
     overlayEl.classList.add("open");
     (type === "inventory" ? document.getElementById("restockGoodQty") : qtyInput).focus();
 }
 
-function updateRestockExpiryAvailability() {
-    const itemType = document.getElementById("restockItemType")?.value;
+function updateRestockExpiryAvailability(item) {
     const expiry = document.getElementById("restockExpirationDate");
     if (!expiry) return;
-    const nonPerishable = itemType === "Non-Perishable";
+    const nonPerishable = item?.itemType === "Non-Perishable";
     expiry.disabled = nonPerishable;
     if (nonPerishable) expiry.value = "";
 }
@@ -207,7 +188,7 @@ async function doRestock({ id, type, label, quantity, reason, receiving }) {
         }
 
         showToast(type === "inventory"
-            ? `Received "${label}": ${receiving.goodQuantity} good, ${receiving.defectiveQuantity} defective.`
+            ? `Restocked "${label}": ${receiving.goodQuantity} good, ${receiving.defectiveQuantity} defective.`
             : `Restocked "${label}" +${quantity}.`);
         if (typeof loadLiveInventoryData === "function") loadLiveInventoryData();
         if (typeof loadLiveMenuData === "function") loadLiveMenuData();

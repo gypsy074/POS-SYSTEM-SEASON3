@@ -284,13 +284,13 @@ const inventorySchema = new mongoose.Schema({
     price: { type: Number, required: true, min: 0 },
     stock: { type: Number, required: true, min: 0 },
     kitchenStock: { type: Number, default: 0, min: 0 },
+    maxStock: { type: Number, min: 0 },
     fallbackToInventory: { type: Boolean, default: true },
     itemType: { type: String, enum: ['Perishable', 'Non-Perishable'], default: 'Perishable' },
     rotationRule: { type: String, enum: ['FEFO', 'FIFO'], default: 'FEFO' },
     storageLocation: { type: String, default: 'Main Storage', trim: true, maxlength: 100 },
     supplierName: { type: String, default: '', trim: true, maxlength: 120 },
     minStock: { type: Number, default: 10, min: 0 },
-    maxStock: { type: Number, default: 50, min: 0 },
     status: { type: String, default: 'Available' },
     preparationStation: { type: String, enum: ['Kitchen', 'Barista', 'Counter'], default: 'Kitchen' },
     menuProductIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Product' }],
@@ -329,6 +329,10 @@ const replenishmentAlertSchema = new mongoose.Schema({
     itemName: { type: String, required: true, trim: true },
     remainingStock: { type: Number, required: true, min: 0 },
     threshold: { type: Number, required: true, min: 0 },
+    usableSupply: { type: Number, default: 0, min: 0 },
+    maxSupply: { type: Number, default: 0, min: 0 },
+    percentage: { type: Number, default: 0, min: 0, max: 100 },
+    stockStatus: { type: String, enum: ['Out of Stock', 'Low Stock', 'Fresh / In Stock'], default: 'Low Stock' },
     status: { type: String, enum: ['LOW_STOCK', 'OUT_OF_STOCK'], required: true },
     timestamp: { type: Date, default: Date.now, index: true }
 });
@@ -560,6 +564,47 @@ function inferPreparationStation(raw, fallbackCategory = "") {
     return 'Kitchen';
 }
 
+function computeMenuStockStatus(mainStock, kitchenStock, maxStock, unitsPerSale, lowStockThreshold) {
+    const usableSupply = Number(mainStock || 0) + Number(kitchenStock || 0);
+    const requestedPerSale = Number(unitsPerSale || 1);
+    const perSale = Number(unitsPerSale) === 0
+        ? 1
+        : Math.max(1, Number.isFinite(requestedPerSale) ? requestedPerSale : 1);
+    const effectiveMax = Math.max(usableSupply, Number(maxStock || 0), perSale);
+    const saleableServings = Math.floor(usableSupply / perSale);
+    const maxServings = Math.max(1, Math.floor(effectiveMax / perSale));
+    const percentage = Math.min(100, Math.max(0, Math.round((saleableServings / maxServings) * 100)));
+    const threshold = Number(lowStockThreshold || 0);
+    const status = usableSupply <= 0 || saleableServings <= 0
+        ? "Out of Stock"
+        : usableSupply <= threshold
+            ? "Low Stock"
+            : "Fresh / In Stock";
+    return { usableSupply, perSale, effectiveMax, saleableServings, maxServings, percentage, status };
+}
+
+function inventoryMaxStock(item) {
+    const mainStock = Math.max(0, Number(item.stock) || 0);
+    const kitchenStock = Math.max(0, Number(item.kitchenStock) || 0);
+    const threshold = Math.max(0, Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock) || 0);
+    const storedMax = Number(item.maxStock);
+    return Number.isFinite(storedMax) && storedMax > 0
+        ? storedMax
+        : Math.max(mainStock + kitchenStock, threshold * 4, 1);
+}
+
+function validateInventoryCapacity(payload) {
+    const threshold = Math.max(0, Number(payload.lowStockThreshold) || 0);
+    const unitsPerSale = Math.max(0, Number(payload.unitsPerSale) || 0);
+    if (Number(payload.maxStock) <= threshold) {
+        return 'Main Inventory Stock (Max) must be greater than Low Stock Threshold (Min).';
+    }
+    if (unitsPerSale > 0 && threshold < unitsPerSale) {
+        return 'Low Stock Threshold (Min) must be at least Units per Sale.';
+    }
+    return '';
+}
+
 // Inventory items may be linked to a menu product — the linked product's
 // data (name, category, price, stock, threshold) is inherited on save
 // unless the form explicitly overrides a field. `existing` backs up any
@@ -581,14 +626,22 @@ function inventoryFromPayload(input, product, existing) {
         return undefined;
     };
     const minStock = Number.isFinite(Number(input.minStock)) ? Math.max(0, Number(input.minStock)) : (Number.isFinite(Number(src.minStock)) ? Math.max(0, Number(src.minStock)) : 10);
-    const maxStock = Number.isFinite(Number(input.maxStock)) ? Math.max(minStock, Number(input.maxStock)) : (Number.isFinite(Number(src.maxStock)) ? Math.max(minStock, Number(src.maxStock)) : Math.max(minStock, 50));
+    const reorderThreshold = pickNum('lowStockThreshold')
+        ?? pickNum('reorderThreshold')
+        ?? pickNum('minStock')
+        ?? Math.max(0, Number(src.reorderThreshold ?? src.lowStockThreshold ?? 10));
+    const maxStock = Number.isFinite(Number(input.maxStock))
+        ? Math.max(0, Number(input.maxStock))
+        : existing && Number.isFinite(Number(existing.maxStock)) && Number(existing.maxStock) > 0
+            ? Number(existing.maxStock)
+            : Math.max(
+                Number(input.stock ?? existing?.stock ?? 0) + Number(input.kitchenStock ?? existing?.kitchenStock ?? 0),
+                reorderThreshold * 4,
+                1
+            );
     const itemType = ['Perishable', 'Non-Perishable'].includes(input.itemType)
         ? input.itemType
         : (['Perishable', 'Non-Perishable'].includes(src.itemType) ? src.itemType : 'Perishable');
-    const reorderThreshold = pickNum('reorderThreshold')
-        ?? pickNum('lowStockThreshold')
-        ?? pickNum('minStock')
-        ?? Math.max(0, Number(src.reorderThreshold ?? src.lowStockThreshold ?? 10));
     return {
         productName: String(input.productName || src.productName || src.name || "").trim() || "Unknown Item",
         category: String(input.category || src.category || "").trim() || "Uncategorized",
@@ -599,7 +652,7 @@ function inventoryFromPayload(input, product, existing) {
         stock: pickNum("stock"),
         kitchenStock: Number.isFinite(Number(input.kitchenStock))
             ? Math.max(0, Number(input.kitchenStock))
-            : Math.max(0, Number(src.kitchenStock) || 0),
+            : Math.max(0, Number(existing?.kitchenStock ?? src.kitchenStock) || 0),
         fallbackToInventory: input.fallbackToInventory === undefined
             ? src.fallbackToInventory !== false
             : Boolean(input.fallbackToInventory),
@@ -630,18 +683,28 @@ async function syncProductsFromInventory(productIds) {
         });
         if (!supplies.length) continue;
 
-        const availableStock = Math.max(0, Math.min(...await Promise.all(supplies.map(async supply => {
-            const units = Math.max(0.001, Number(supply.unitsPerSale) || 1);
+        const supplyStatuses = await Promise.all(supplies.map(async supply => {
+            const mainStock = await usableInventoryQuantity(supply);
             const kitchenStock = Math.max(0, Number(supply.kitchenStock) || 0);
-            const availableQuantity = supply.fallbackToInventory === false
-                ? kitchenStock
-                : await usableInventoryQuantity(supply) + kitchenStock;
-            return Math.floor(availableQuantity / units);
-        }))));
+            const result = computeMenuStockStatus(
+                mainStock,
+                kitchenStock,
+                inventoryMaxStock(supply),
+                supply.unitsPerSale,
+                supply.lowStockThreshold ?? supply.reorderThreshold ?? supply.minStock
+            );
+            return result;
+        }));
+        const availableStock = Math.max(0, Math.min(...supplyStatuses.map(result => result.saleableServings)));
+        const status = supplyStatuses.some(result => result.status === "Out of Stock")
+            ? "Out of Stock"
+            : supplyStatuses.some(result => result.status === "Low Stock")
+                ? "Low Stock"
+                : "Fresh / In Stock";
         await Product.findOneAndUpdate(idMatchFilter(productId), {
             $set: {
                 stock: availableStock,
-                status: availableStock > 0 ? "Available" : "Out of Stock"
+                status
             }
         });
     }
@@ -659,14 +722,28 @@ function broadcastReplenishmentEvent(notification) {
     }
 }
 
-async function persistAndBroadcastReplenishmentAlert({ itemId, itemName, remainingStock, threshold, itemKind = 'Inventory' }) {
-    const status = remainingStock <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK';
+async function persistAndBroadcastReplenishmentAlert({
+    itemId,
+    itemName,
+    remainingStock,
+    threshold,
+    itemKind = 'Inventory',
+    usableSupply = remainingStock,
+    maxSupply = 0,
+    percentage = 0,
+    stockStatus = remainingStock <= 0 ? 'Out of Stock' : 'Low Stock'
+}) {
+    const status = stockStatus === 'Out of Stock' ? 'OUT_OF_STOCK' : 'LOW_STOCK';
     const record = await ReplenishmentAlert.create({
         itemKind,
         itemId: String(itemId),
         itemName: String(itemName),
         remainingStock,
         threshold,
+        usableSupply,
+        maxSupply,
+        percentage,
+        stockStatus,
         status
     });
     const alert = {
@@ -676,6 +753,10 @@ async function persistAndBroadcastReplenishmentAlert({ itemId, itemName, remaini
         itemName: String(itemName),
         remainingStock,
         threshold,
+        usableSupply,
+        maxSupply,
+        percentage,
+        stockStatus,
         status,
         timestamp: record.timestamp.toISOString()
     };
@@ -693,7 +774,7 @@ async function persistAndBroadcastReplenishmentAlert({ itemId, itemName, remaini
     const pushPayload = {
         ...alert,
         title: `Replenishment needed — ${alert.itemName}`,
-        body: `${alert.remainingStock} remaining · reorder point ${alert.threshold}`,
+        body: `${alert.remainingStock} servings · ${alert.usableSupply} raw units · ${alert.percentage}% capacity · low-stock point ${alert.threshold}`,
         url: itemKind === 'Menu'
             ? `/ADMIN/admin.html?focusMenu=${encodeURIComponent(alert.itemId)}`
             : `/ADMIN/admin.html?focusInventory=${encodeURIComponent(alert.itemId)}&receiveStock=1`
@@ -724,7 +805,18 @@ async function inventoryUsableTotal(item) {
 async function snapshotInventoryUsableStock(items) {
     const snapshot = new Map();
     for (const item of items || []) {
-        if (item && item._id) snapshot.set(String(item._id), await inventoryUsableTotal(item));
+        if (item && item._id) {
+            const mainStock = await usableInventoryQuantity(item);
+            const kitchenStock = Math.max(0, Number(item.kitchenStock) || 0);
+            const stockStatus = computeMenuStockStatus(
+                mainStock,
+                kitchenStock,
+                inventoryMaxStock(item),
+                item.unitsPerSale,
+                item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
+            );
+            snapshot.set(String(item._id), stockStatus);
+        }
     }
     return snapshot;
 }
@@ -734,16 +826,34 @@ async function notifyInventoryThresholdCrossings(snapshot) {
         try {
             const item = await InventoryItem.findOne(idMatchFilter(itemId));
             if (!item) continue;
-            const remainingStock = await inventoryUsableTotal(item);
-            const threshold = Math.max(0, Number(item.reorderThreshold ?? item.lowStockThreshold ?? item.minStock ?? 10) || 0);
-            const crossedThreshold = previousStock > threshold && remainingStock <= threshold;
-            const reachedZero = previousStock > 0 && remainingStock <= 0;
-            if (!crossedThreshold && !reachedZero) continue;
+            const mainStock = await usableInventoryQuantity(item);
+            const kitchenStock = Math.max(0, Number(item.kitchenStock) || 0);
+            const currentStatus = computeMenuStockStatus(
+                mainStock,
+                kitchenStock,
+                inventoryMaxStock(item),
+                item.unitsPerSale,
+                item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
+            );
+            const previousStatus = previousStock && typeof previousStock === 'object'
+                ? previousStock.status
+                : computeMenuStockStatus(
+                    Number(previousStock) || 0,
+                    0,
+                    inventoryMaxStock(item),
+                    item.unitsPerSale,
+                    item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
+                ).status;
+            if (previousStatus !== 'Fresh / In Stock' || currentStatus.status === 'Fresh / In Stock') continue;
             await persistAndBroadcastReplenishmentAlert({
                 itemId: item._id,
                 itemName: item.productName,
-                remainingStock,
-                threshold
+                remainingStock: currentStatus.saleableServings,
+                threshold: Math.max(0, Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock) || 0),
+                usableSupply: currentStatus.usableSupply,
+                maxSupply: currentStatus.effectiveMax,
+                percentage: currentStatus.percentage,
+                stockStatus: currentStatus.status
             });
         } catch (err) {
             console.error(`Replenishment alert failed for inventory item ${itemId}:`, err.message);
@@ -760,16 +870,30 @@ async function notifyReplenishmentThresholdCrossing(productId, previousStock) {
     }).select('_id').lean();
     if (supplies.length) return;
     const threshold = Math.max(0, Number(product.lowStockThreshold) || 0);
-    const previous = Number(previousStock);
-    const current = Number(product.stock) || 0;
-    const crossedThreshold = Number.isFinite(previous) && previous > threshold && current <= threshold;
-    const reachedZero = Number.isFinite(previous) && previous > 0 && current <= 0;
-    if (!crossedThreshold && !reachedZero) return;
+    const currentStatus = computeMenuStockStatus(
+        Number(product.stock) || 0,
+        0,
+        product.maxStock,
+        1,
+        threshold
+    );
+    const previousStatus = computeMenuStockStatus(
+        Number(previousStock) || 0,
+        0,
+        product.maxStock,
+        1,
+        threshold
+    );
+    if (previousStatus.status !== 'Fresh / In Stock' || currentStatus.status === 'Fresh / In Stock') return;
     await persistAndBroadcastReplenishmentAlert({
         itemId: product._id,
         itemName: product.name,
-        remainingStock: current,
+        remainingStock: currentStatus.saleableServings,
         threshold,
+        usableSupply: currentStatus.usableSupply,
+        maxSupply: currentStatus.effectiveMax,
+        percentage: currentStatus.percentage,
+        stockStatus: currentStatus.status,
         itemKind: 'Menu'
     });
 }
@@ -2798,9 +2922,11 @@ app.get('/api/inventory', authRequired(), async (req, res) => {
         const result = await Promise.all(items.map(async item => {
             const batches = sortInventoryBatches(await InventoryBatch.find({ itemId: String(item._id) }), item);
             const stock = usableQuantityFromBatches(item, batches);
+            const itemData = item.toObject();
             return {
-                ...item.toObject(),
+                ...itemData,
                 stock,
+                maxStock: inventoryMaxStock({ ...itemData, stock }),
                 status: stock > 0 ? 'Available' : 'Sold Out',
                 batches
             };
@@ -2823,6 +2949,8 @@ app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) 
         if (!payload.productName || !Number.isFinite(payload.price) || !Number.isFinite(payload.stock)) {
             return res.status(400).json({ error: 'Product name, category, price, and stock are required.' });
         }
+        const capacityError = validateInventoryCapacity(payload);
+        if (capacityError) return res.status(400).json({ error: capacityError });
         const expirationDate = input.expirationDate === undefined || input.expirationDate === null || input.expirationDate === ''
             ? null
             : new Date(input.expirationDate);
@@ -2857,7 +2985,7 @@ app.post('/api/inventory', authRequired(['Admin', 'Manager']), async (req, res) 
         writeLog('inventory.create', req.user.username, String(saved._id),
             `Added inventory "${saved.productName}" × ${saved.stock}` +
             (saved.menuProductId ? ' (linked to menu product)' : ''));
-        res.status(201).json({ ...saved.toObject(), batch });
+        res.status(201).json({ ...saved.toObject(), maxStock: inventoryMaxStock(saved), batch });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -2875,6 +3003,8 @@ app.put('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, re
             product = await Product.findOne(idMatchFilter(firstMenuProductId));
         }
         const update = inventoryFromPayload(input, product, existing);
+        const capacityError = validateInventoryCapacity(update);
+        if (capacityError) return res.status(400).json({ error: capacityError });
         // Auto-sync status from stock unless the form chose one explicitly.
         if (input.status === undefined) {
             update.status = update.stock > 0 ? 'Available' : 'Sold Out';
@@ -2957,6 +3087,8 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
         const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
         if (!item) return res.status(404).json({ error: 'Inventory item not found' });
         const body = req.body || {};
+        const capacityBefore = inventoryMaxStock(item);
+        item.maxStock = capacityBefore;
         const legacyAmount = Number(body.amount ?? body.quantity);
         const goodQuantity = Number(body.goodQuantity ?? legacyAmount);
         const defectiveQuantity = Number(body.defectiveQuantity || 0);
@@ -3020,6 +3152,9 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
             });
         }
         const updated = await refreshInventoryStock(item);
+        const usableSupply = Number(updated.stock || 0) + Number(updated.kitchenStock || 0);
+        if (usableSupply > capacityBefore) updated.maxStock = usableSupply;
+        await updated.save();
         const received = goodQuantity + defectiveQuantity;
         writeLog('inventory.receive', req.user.username, req.params.id,
             `Received "${updated.productName}": ${goodQuantity} good, ${defectiveQuantity} defective` +

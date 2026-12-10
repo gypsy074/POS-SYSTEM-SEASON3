@@ -1033,7 +1033,7 @@
                   <section class="inventory-form-card card">
                     <div class="inventory-form-grid">
                       <div class="form-row-group form-row-wide">
-                        <div class="inline-input">
+                        <div class="inline-input inv-linked-menu-field">
                           <label>Linked Menu Items:</label>
                           <div
                             class="inv-linked-tags"
@@ -1090,22 +1090,20 @@
                                 ></i>
                               </button>
                             </div>
-                            <div class="form-row-group form-row-wide">
-                              <div class="inline-input">
-                                <label>Inventory Unit:</label>
-                                <select id="invUnit">
-                                  <option value="g">g</option>
-                                  <option value="mL">mL</option>
-                                  <option value="pcs">pcs</option>
-                                  <option value="packs">packs</option>
-                                </select>
-                              </div>
-                            </div>
                             <div
                               class="category-dropdown-menu"
                               role="listbox"
                             ></div>
                           </div>
+                        </div>
+                        <div class="inline-input">
+                          <label for="invUnit">Inventory Unit:</label>
+                          <select id="invUnit">
+                            <option value="g">g</option>
+                            <option value="mL">mL</option>
+                            <option value="pcs">pcs</option>
+                            <option value="packs">packs</option>
+                          </select>
                         </div>
                       </div>
                       <div class="form-row-group">
@@ -1138,7 +1136,17 @@
                       </div>
                       <div class="form-row-group">
                         <div class="inline-input">
-                          <label>Batch / Lot Number:</label>
+                          <div class="inventory-batch-label">
+                            <label for="invBatchNumber">Batch / Lot Number:</label>
+                            <details class="inventory-help-popover">
+                              <summary aria-label="How batch and lot numbers work">
+                                <i class="fas fa-circle-question" aria-hidden="true"></i>
+                              </summary>
+                              <div class="inventory-help-popover-content" role="note">
+                                A batch or lot number identifies one supplier delivery. Enter the code printed by your supplier to help trace that delivery's received date, expiry, and remaining stock. Leave it blank if no code is provided.
+                              </div>
+                            </details>
+                          </div>
                           <input type="text" id="invBatchNumber" maxlength="80">
                         </div>
                         <div class="inline-input">
@@ -1156,22 +1164,34 @@
                       </div>
                       <div class="form-row-group">
                         <div class="inline-input">
-                          <label>Unit Cost:</label>
+                          <label for="invPrice">
+                            <span>Unit Cost:</span>
+                            <small class="inventory-field-meta" id="invPriceUnitHint">Price per inventory unit (pcs)</small>
+                          </label>
                           <input type="number" step="0.01" id="invPrice" />
                         </div>
                         <div class="inline-input">
-                          <label>Main Inventory Stock:</label>
-                          <input type="number" id="invStock" />
+                          <label for="invStock">
+                            <span>Main Inventory Stock</span>
+                            <small class="inventory-capacity-tag">(Max)</small>
+                          </label>
+                          <input type="number" id="invStock" min="0" step="0.001" placeholder="50" />
                         </div>
                       </div>
+                      <p class="inventory-hint form-row-wide">
+                        <i class="fas fa-circle-info"></i> Max sets the 100% full-capacity ceiling; Min is the raw-stock trigger for Low Stock alerts. Both use the selected Inventory Unit.
+                      </p>
                       <div class="form-row-group">
                         <div class="inline-input">
-                          <label>Low Stock Threshold:</label>
+                          <label for="invThreshold">
+                            <span>Low Stock Threshold</span>
+                            <small class="inventory-capacity-tag">(Min)</small>
+                          </label>
                           <input
                             type="number"
                             id="invThreshold"
                             min="0"
-                            step="1"
+                            step="0.001"
                             placeholder="10"
                           />
                         </div>
@@ -1672,11 +1692,11 @@
     <script src="js/returns.js?v=2"></script>
     <script src="js/sales-report.js?v=3"></script>
     <script src="js/insights.js?v=42"></script>
-    <script src="js/menu.js?v=46"></script>
+    <script src="js/menu.js?v=47"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
     <script src="js/users.js?v=45"></script>
     <script src="js/inventory.js?v=55"></script>
-    <script src="js/restock.js?v=4"></script>
+    <script src="js/restock.js?v=5"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=2"></script>
     <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>

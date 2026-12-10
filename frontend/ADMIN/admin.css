@@ -4699,6 +4699,177 @@ body.dark .category-input-wrap {
   border-radius: 10px;
 }
 
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) {
+  display: flex;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > label {
+  display: flex;
+  width: auto;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.25;
+}
+
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > input,
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > select,
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > .category-dropdown,
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > output {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+#inventoryModalOverlay .inventory-form-grid .inline-input:not(.inv-linked-menu-field) > output {
+  align-self: flex-start;
+}
+
+#inventoryModalOverlay .inventory-form-grid .inline-input > small {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 1fr);
+  grid-template-areas:
+    "label label"
+    "tags action";
+  align-items: start;
+  gap: 8px 16px;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field > label {
+  grid-area: label;
+  width: auto;
+  text-align: left;
+  white-space: normal;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field > .inv-linked-tags {
+  grid-area: tags;
+  min-width: 0;
+  margin: 0;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field .inv-link-tag {
+  max-width: none;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field > #invLinkedProducts {
+  display: none;
+}
+
+#inventoryModalOverlay .inv-linked-menu-field > .inv-product-link-trigger {
+  grid-area: action;
+  align-self: start;
+  width: 100%;
+  min-height: 42px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#inventoryModalOverlay .inventory-field-meta {
+  color: #806b55;
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+#inventoryModalOverlay .inventory-capacity-tag {
+  display: inline-flex;
+  border-radius: 999px;
+  padding: 2px 7px;
+  background: #f3e7d9;
+  color: #805a35;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+body.dark #inventoryModalOverlay .inventory-field-meta {
+  color: #b09a80;
+}
+
+body.dark #inventoryModalOverlay .inventory-capacity-tag {
+  background: #3a2d1f;
+  color: #d3b18a;
+}
+
+#inventoryModalOverlay .inventory-batch-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#inventoryModalOverlay .inventory-batch-label > label {
+  width: auto;
+  text-align: left;
+  white-space: normal;
+}
+
+#inventoryModalOverlay .inventory-help-popover {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+#inventoryModalOverlay .inventory-help-popover > summary {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: #8a623a;
+  cursor: pointer;
+  list-style: none;
+}
+
+#inventoryModalOverlay .inventory-help-popover > summary::-webkit-details-marker {
+  display: none;
+}
+
+#inventoryModalOverlay .inventory-help-popover > summary:focus-visible {
+  outline: 2px solid var(--accent-brown);
+  outline-offset: 2px;
+}
+
+#inventoryModalOverlay .inventory-help-popover-content {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 0;
+  width: min(300px, calc(100vw - 56px));
+  padding: 11px 13px;
+  border: 1px solid #d8c4a8;
+  border-radius: 9px;
+  background: #fffaf4;
+  box-shadow: 0 8px 24px rgba(43, 31, 21, 0.18);
+  color: #4a3520;
+  font-size: 0.8rem;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+body.dark #inventoryModalOverlay .inventory-help-popover > summary {
+  color: #d3b18a;
+}
+
+body.dark #inventoryModalOverlay .inventory-help-popover-content {
+  border-color: #57432c;
+  background: #2e2318;
+  color: #e8dccb;
+}
+
 body.dark .inventory-hint {
   background: #3a2d1f;
   border-color: #57432c;
@@ -4792,6 +4963,14 @@ body.dark .inventory-hint {
   font-size: 12px;
   font-weight: 700;
   color: #475569;
+}
+
+.restock-field-help {
+  display: block;
+  margin: -8px 0 14px;
+  color: #64748b;
+  font-size: 0.75rem;
+  line-height: 1.4;
 }
 
 .restock-field {
@@ -4951,6 +5130,10 @@ body.dark .restock-field {
 }
 
 body.dark .restock-field-label {
+  color: #b09a80;
+}
+
+body.dark .restock-field-help {
   color: #b09a80;
 }
 
@@ -5955,6 +6138,14 @@ body.dark .design-table tbody tr:hover td {
   .admin-modal-body .inventory-form-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
+  }
+
+  #inventoryModalOverlay .inv-linked-menu-field {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "label"
+      "action"
+      "tags";
   }
 
   .admin-modal-body .form-row-group,

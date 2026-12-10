@@ -230,6 +230,9 @@ function setupDashboardCardLinks() {
 }
 
 function getNotificationProductStock(product) {
+    if (typeof getMenuStockStatus === "function") {
+        return getMenuStockStatus(product, allInventory).saleableServings;
+    }
     const supplies = (allInventory || []).filter(item => {
         const ids = Array.isArray(item.menuProductIds) ? item.menuProductIds.map(String) : [];
         if (item.menuProductId) ids.push(String(item.menuProductId));
@@ -242,8 +245,7 @@ function getNotificationProductStock(product) {
     const linkedStock = supplies.length
         ? Math.min(...supplies.map(item =>
             Math.floor(Math.max(0,
-                (item.fallbackToInventory === false ? 0 : Number(item.stock) || 0)
-                + (Number(item.kitchenStock) || 0)
+                (Number(item.stock) || 0) + (Number(item.kitchenStock) || 0)
             ) / Math.max(0.001, Number(item.unitsPerSale) || 1))
         ))
         : null;
@@ -254,29 +256,46 @@ function getNotificationProductStock(product) {
 }
 
 function isNotificationProductSoldOut(product, stock = getNotificationProductStock(product)) {
-    return String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
+    const derivedStatus = typeof getMenuStockStatus === "function"
+        ? getMenuStockStatus(product, allInventory).status
+        : String(product.status || "");
+    return String(derivedStatus).toLowerCase() === "out of stock"
+        || (typeof getMenuStockStatus !== "function" && stock <= 0);
 }
 
 function getMenuProductNotificationStock(product) {
+    if (typeof getMenuStockStatus === "function") {
+        return getMenuStockStatus(product, allInventory).saleableServings;
+    }
     return product.stock === undefined || product.stock === null
         ? String(product.status || "").toLowerCase() === "out of stock" ? 0 : 999
         : Math.max(0, Number(product.stock) || 0);
 }
 
 function getLowStockInventoryItems() {
-    return (allInventory || []).filter(item =>
-        Number(item.stock ?? 0) + Number(item.kitchenStock ?? 0)
-            <= Number(item.reorderThreshold ?? item.lowStockThreshold ?? item.minStock ?? 10)
-    ).sort((a, b) =>
-        Number(a.stock ?? 0) + Number(a.kitchenStock ?? 0)
-        - Number(b.stock ?? 0) - Number(b.kitchenStock ?? 0)
-    );
+    const statusFor = item => {
+        const usableSupply = Number(item.stock ?? 0) + Number(item.kitchenStock ?? 0);
+        const threshold = Number(item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? 0);
+        const storedMax = Number(item.maxStock);
+        const maxStock = Number.isFinite(storedMax) && storedMax > 0
+            ? storedMax
+            : Math.max(usableSupply, threshold * 4, 1);
+        return typeof computeMenuStockStatus === "function"
+            ? computeMenuStockStatus(item.stock, item.kitchenStock, maxStock, item.unitsPerSale, threshold)
+            : { usableSupply, percentage: 0, status: usableSupply <= 0 ? "Out of Stock" : usableSupply <= threshold ? "Low Stock" : "Fresh / In Stock" };
+    };
+    return (allInventory || [])
+        .filter(item => statusFor(item).status !== "Fresh / In Stock")
+        .sort((a, b) => statusFor(a).percentage - statusFor(b).percentage);
 }
 
 function getLowStockNotificationProducts() {
     return (allProducts || []).filter(product => {
         const stock = getMenuProductNotificationStock(product);
-        return isNotificationProductSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
+        const status = typeof getMenuStockStatus === "function"
+            ? getMenuStockStatus(product, allInventory).status
+            : stock <= Number(product.lowStockThreshold ?? 10) ? "Low Stock" : "Fresh / In Stock";
+        return status !== "Fresh / In Stock";
     }).sort((a, b) =>
         Number(isNotificationProductSoldOut(b, getMenuProductNotificationStock(b)))
         - Number(isNotificationProductSoldOut(a, getMenuProductNotificationStock(a)))
@@ -916,8 +935,7 @@ function renderDailySnapshot() {
         .filter(w => isSameDay(w.date))
         .reduce((s, w) => s + Number(w.totalCost || 0), 0);
 
-    const lowStock = (allProducts || [])
-        .filter(p => Number(p.stock ?? 0) <= Number(p.lowStockThreshold ?? 10)).length;
+    const lowStock = getLowStockNotificationProducts().length;
 
     const ai = window.__aiInsightsData || {};
     const restock = (ai.restock || [])[0] || null;
