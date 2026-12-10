@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "jest --runInBand",
+    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand",
     "backup": "node scripts/backup.js",
     "restore": "node scripts/restore.js",
     "mirror": "node scripts/mirror.js",
@@ -25,9 +25,13 @@
     "express-rate-limit": "^8.6.2",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.7.1",
+    "mongoose": "^9.13.4",
     "nodemailer": "^10.0.16",
     "web-push": "^3.6.7"
+  },
+  "overrides": {
+    "glob": "14.0.9",
+    "minimatch": "11.0.12"
   },
   "devDependencies": {
     "jest": "^30.5.2",
