@@ -13,7 +13,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS">
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png">
     <link rel="stylesheet" href="/js/pwa.css?v=5">
-    <link rel="stylesheet" href="pos.css?v=8" />
+    <link rel="stylesheet" href="pos.css?v=9" />
     <link
       rel="stylesheet"
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
@@ -330,36 +330,14 @@
             class="senior-discount-chip"
             id="checkoutDiscountChip"
             aria-expanded="false"
+            aria-controls="checkoutDiscountModalOverlay"
           >
             <i class="fa-solid fa-id-card"></i>
             <span id="checkoutDiscountLabel">Discount</span>
             <i class="fa-solid fa-chevron-down senior-chip-chevron"></i>
           </button>
-          <div class="senior-discount-panel hidden" id="checkoutDiscountPanel">
-            <label class="senior-discount-label" for="checkoutDiscountSelect">Discount type</label>
-            <select id="checkoutDiscountSelect">
-              <option value="">No discount</option>
-            </select>
-            <p class="discount-calculation-info">VAT-exempt discounts remove VAT from eligible unit prices before applying the discount. Standard discounts apply to eligible items under the normal VAT policy. The receipt prints the VATable Sales, VAT Amount, VAT-Exempt Sales, Less VAT, Less Discount, and Total Due breakdown.</p>
-            <div class="senior-discount-fields hidden" id="checkoutDiscountFields">
-              <label for="discountIdsInput">ID number(s), one per line</label>
-              <textarea
-                id="discountIdsInput"
-                rows="2"
-                maxlength="1000"
-                placeholder="Enter one qualifying ID per line"
-                autocomplete="off"
-              ></textarea>
-              <label for="discountCustomerNamesInput">Customer name(s), one per line in matching order</label>
-              <textarea
-                id="discountCustomerNamesInput"
-                rows="2"
-                maxlength="2000"
-                placeholder="Enter the name for each ID"
-                autocomplete="off"
-              ></textarea>
-            </div>
-          </div>
+          <input type="hidden" id="discountIdsInput" />
+          <input type="hidden" id="discountCustomerNamesInput" />
 
           <div class="payment-options">
             <label class="radio-container">
@@ -432,6 +410,63 @@
       id="orderPanelBackdrop"
       aria-hidden="true"
     ></div>
+
+    <div class="discount-modal-overlay hidden" id="checkoutDiscountModalOverlay" aria-hidden="true">
+      <section
+        class="discount-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="checkoutDiscountModalTitle"
+      >
+        <header class="discount-modal-header">
+          <div class="discount-modal-icon"><i class="fa-solid fa-id-card"></i></div>
+          <div>
+            <h2 id="checkoutDiscountModalTitle">Apply a discount</h2>
+            <p>Select a discount and enter the holder details.</p>
+          </div>
+          <button type="button" class="discount-modal-close" id="checkoutDiscountCloseBtn" aria-label="Close discount dialog">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </header>
+        <div class="discount-modal-content">
+          <label class="discount-modal-label" for="checkoutDiscountSelect">Discount type</label>
+          <div class="discount-select-wrap">
+            <i class="fa-solid fa-tag" aria-hidden="true"></i>
+            <select id="checkoutDiscountSelect">
+              <option value="">No discount</option>
+            </select>
+            <i class="fa-solid fa-chevron-down discount-select-chevron" aria-hidden="true"></i>
+          </div>
+          <p class="discount-calculation-info">
+            VAT-exempt discounts remove VAT from eligible items before applying the discount. The receipt shows the full tax and discount breakdown.
+          </p>
+          <div class="discount-modal-fields hidden" id="checkoutDiscountFields">
+            <label for="discountModalIdsInput">ID number(s) <span>One per line</span></label>
+            <textarea
+              id="discountModalIdsInput"
+              rows="2"
+              maxlength="1000"
+              placeholder="Enter one qualifying ID per line"
+              autocomplete="off"
+            ></textarea>
+            <label for="discountModalCustomerNamesInput">Discount holder name(s) <span>Match the ID order</span></label>
+            <textarea
+              id="discountModalCustomerNamesInput"
+              rows="2"
+              maxlength="2000"
+              placeholder="Enter one full name per line"
+              autocomplete="off"
+            ></textarea>
+          </div>
+        </div>
+        <footer class="discount-modal-actions">
+          <button type="button" class="discount-modal-btn discount-modal-cancel" id="checkoutDiscountCancelBtn">Cancel</button>
+          <button type="button" class="discount-modal-btn discount-modal-apply" id="checkoutDiscountApplyBtn">
+            <i class="fa-solid fa-check"></i> Apply discount
+          </button>
+        </footer>
+      </section>
+    </div>
 
     <!-- Order confirmation modal (blends with the cashier theme) -->
     <div class="pos-modal-overlay" id="posModalOverlay">

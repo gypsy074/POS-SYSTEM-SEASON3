@@ -1138,65 +1138,231 @@ button.notification-item:focus-visible {
   transform: rotate(180deg);
 }
 
-.senior-discount-panel {
-  width: 100%;
-  box-sizing: border-box;
-  margin-top: 8px;
-  padding: 10px;
-  border: 1px solid #ead9c8;
-  border-radius: 12px;
-  background: #fffaf5;
-}
-
-.senior-discount-panel .discount-calculation-info {
-  margin: 8px 0;
-  padding: 8px 10px;
-  border: 1px solid #e6c997;
-  border-left: 4px solid #ba8645;
-  border-radius: 8px;
-  background: #fff8e9;
-  color: #5b4427;
-  font-size: 0.72rem;
-  line-height: 1.4;
-}
-
-.senior-discount-toggle {
+.discount-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10020;
   display: flex;
   align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(48, 32, 20, 0.58);
+  backdrop-filter: blur(4px);
+}
+
+.discount-modal {
+  width: min(460px, 100%);
+  max-height: min(88dvh, 680px);
+  overflow-y: auto;
+  border: 1px solid #e5cfbb;
+  border-radius: 24px;
+  background: var(--white);
+  box-shadow: 0 24px 70px rgba(48, 32, 20, 0.35);
+}
+
+.discount-modal-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 22px 16px;
+  border-bottom: 1px solid #f0e5da;
+}
+
+.discount-modal-icon {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 15px;
+  background: #f7eadc;
+  color: var(--accent-brown);
+  font-size: 1.1rem;
+}
+
+.discount-modal-header h2 {
+  margin: 0;
+  color: var(--dark-brown);
+  font-size: 1.08rem;
+}
+
+.discount-modal-header p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.discount-modal-close {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  place-items: center;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.discount-modal-close:hover {
+  background: #f7eadc;
+  color: var(--dark-brown);
+}
+
+.discount-modal-content {
+  display: grid;
+  gap: 10px;
+  padding: 18px 22px 20px;
+}
+
+.discount-modal-label,
+.discount-modal-fields label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   gap: 8px;
-  min-width: 0;
   color: var(--dark-brown);
   font-size: 0.8rem;
   font-weight: 700;
-  cursor: pointer;
 }
 
-.senior-discount-toggle input {
-  width: auto;
-  accent-color: var(--accent-brown);
+.discount-select-wrap {
+  position: relative;
 }
 
-.senior-discount-fields {
+.discount-select-wrap > i:first-child {
+  position: absolute;
+  top: 50%;
+  left: 13px;
+  z-index: 1;
+  color: var(--accent-brown);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.discount-select-wrap select {
+  width: 100%;
+  box-sizing: border-box;
+  appearance: none;
+  padding: 12px 40px;
+  border: 1px solid #ddc7b2;
+  border-radius: 12px;
+  outline: none;
+  background: #fffaf5;
+  color: var(--text-dark);
+  font: inherit;
+  font-size: 0.88rem;
+}
+
+.discount-select-wrap select:focus,
+.discount-modal-fields textarea:focus {
+  border-color: var(--accent-brown);
+  box-shadow: 0 0 0 3px rgba(166, 124, 82, 0.16);
+}
+
+.discount-select-chevron {
+  position: absolute;
+  top: 50%;
+  right: 14px;
+  color: var(--text-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.discount-calculation-info {
+  margin: 0;
+  padding: 11px 12px;
+  border: 1px solid #f0dfc5;
+  border-left: 4px solid #ba8645;
+  border-radius: 10px;
+  background: #fff8e9;
+  color: #5b4427;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
+.discount-modal-fields {
   display: grid;
   gap: 8px;
-  margin-top: 10px;
-  min-width: 0;
+  padding-top: 4px;
 }
 
-.senior-discount-fields input,
-.senior-discount-fields textarea {
+.discount-modal-fields label:not(:first-child) {
+  margin-top: 4px;
+}
+
+.discount-modal-fields label span {
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 500;
+}
+
+.discount-modal-fields textarea {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: 9px 10px;
-  border: 1px solid #e1d3c5;
-  border-radius: 9px;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid #ddc7b2;
+  border-radius: 11px;
+  outline: none;
   background: #fff;
   color: var(--text-dark);
   font: inherit;
-  font-size: 0.8rem;
-  outline-color: var(--accent-brown);
-  resize: vertical;
+  font-size: 0.84rem;
+}
+
+.discount-modal-fields textarea::placeholder {
+  color: #a3988d;
+}
+
+.discount-modal-actions {
+  display: flex;
+  gap: 10px;
+  padding: 14px 22px 20px;
+  border-top: 1px solid #f0e5da;
+}
+
+.discount-modal-btn {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 12px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 700;
+  transition: background 0.2s ease, transform 0.15s ease;
+}
+
+.discount-modal-btn:active {
+  transform: scale(0.98);
+}
+
+.discount-modal-cancel {
+  background: #f3e8dd;
+  color: var(--dark-brown);
+}
+
+.discount-modal-cancel:hover {
+  background: #ead9c8;
+}
+
+.discount-modal-apply {
+  background: var(--accent-brown);
+  color: #fff;
+  box-shadow: 0 5px 14px rgba(122, 82, 48, 0.22);
+}
+
+.discount-modal-apply:hover {
+  background: var(--dark-brown);
 }
 
 /*6. Interactive Shopping Cart Rows*/
@@ -2912,6 +3078,7 @@ qty-btn {
   .history-panel,
   .history-backdrop,
   .pos-modal-overlay,
+  .discount-modal-overlay,
   .calc-modal-overlay {
     display: none;
   }
@@ -3117,6 +3284,7 @@ qty-btn {
   .history-panel,
   .history-backdrop,
   .pos-modal-overlay,
+  .discount-modal-overlay,
   .calc-modal-overlay,
   .device-block,
   .offline-banner {
@@ -3354,9 +3522,8 @@ body.dark .waste-log-form input,
 body.dark .waste-log-form select,
 body.dark .waste-log-form textarea,
 body.dark .history-search-wrap input,
-body.dark .senior-discount-panel input,
-body.dark .senior-discount-panel textarea,
-body.dark .senior-discount-panel select,
+body.dark .discount-select-wrap select,
+body.dark .discount-modal-fields textarea,
 body.dark .calc-modal-card input,
 body.dark .gcash-ref-field input {
   background: #241f1a;
@@ -3364,7 +3531,7 @@ body.dark .gcash-ref-field input {
   color: var(--text-dark);
 }
 
-body.dark .senior-discount-panel textarea::placeholder {
+body.dark .discount-modal-fields textarea::placeholder {
   color: var(--text-muted);
   opacity: 1;
 }
@@ -3694,14 +3861,6 @@ body.dark ::-webkit-scrollbar-thumb {
     padding: 5px 8px;
     font-size: 0.72rem;
   }
-  .senior-discount-panel {
-    padding: 5px;
-    margin-top: 4px;
-  }
-  .senior-discount-fields input {
-    padding: 5px 8px;
-    font-size: 0.72rem;
-  }
   .cash-calc-bar {
     padding: 5px 8px;
     gap: 6px;
@@ -3822,18 +3981,6 @@ body.dark ::-webkit-scrollbar-thumb {
     font-size: 0.8rem;
   }
   .senior-discount-chip {
-    padding: 5px 8px;
-    font-size: 0.72rem;
-  }
-  .senior-discount-panel {
-    padding: 5px;
-    margin-top: 4px;
-  }
-  .senior-discount-fields {
-    gap: 5px;
-    margin-top: 6px;
-  }
-  .senior-discount-fields input {
     padding: 5px 8px;
     font-size: 0.72rem;
   }
@@ -4009,8 +4156,7 @@ body.dark .senior-discount-chip.active {
   color: var(--accent-brown);
 }
 
-body.dark .senior-discount-chip,
-body.dark .senior-discount-panel {
+body.dark .senior-discount-chip {
   background: #2a251f;
   border-color: #4a4036;
   color: var(--text-dark);
@@ -4021,7 +4167,40 @@ body.dark .senior-discount-chip:hover {
   border-color: var(--accent-brown);
 }
 
-body.dark .senior-discount-toggle {
+body.dark .discount-modal {
+  border-color: #4a4036;
+  background: #2a251f;
+}
+
+body.dark .discount-modal-header {
+  border-bottom-color: #4a4036;
+}
+
+body.dark .discount-modal-icon,
+body.dark .discount-modal-close:hover {
+  background: #3a3025;
+}
+
+body.dark .discount-select-wrap select,
+body.dark .discount-modal-fields textarea {
+  background: #241f1a;
+  border-color: #4a4036;
+  color: var(--text-dark);
+}
+
+body.dark .discount-calculation-info {
+  border-color: #775a2d;
+  background: #302719;
+  color: #ead9b6;
+}
+
+body.dark .discount-modal-actions {
+  border-top-color: #4a4036;
+}
+
+body.dark .discount-modal-cancel,
+body.dark .discount-modal-cancel:hover {
+  background: #3a3025;
   color: var(--text-dark);
 }
 
@@ -4239,18 +4418,6 @@ body.dark .printer-settings-test,
 body.dark .printer-settings-test:hover {
   background: #4a2a2a;
   color: #ff8a8a;
-}
-
-body.dark .senior-discount-fields input {
-  background: #241f1a;
-  border-color: #4a4036;
-  color: var(--text-dark);
-}
-
-body.dark .discount-calculation-info {
-  border-color: #775a2d;
-  background: #302719;
-  color: #ead9b6;
 }
 
 body.dark .history-close-btn:hover {

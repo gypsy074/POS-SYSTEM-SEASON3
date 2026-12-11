@@ -2378,68 +2378,111 @@ function loadCheckoutPricing() {
 
 function setupCheckoutDiscount() {
     const chip = document.getElementById("checkoutDiscountChip");
-    const panel = document.getElementById("checkoutDiscountPanel");
+    const overlay = document.getElementById("checkoutDiscountModalOverlay");
+    const select = document.getElementById("checkoutDiscountSelect");
+    const fields = document.getElementById("checkoutDiscountFields");
+    const modalIdsInput = document.getElementById("discountModalIdsInput");
+    const modalNamesInput = document.getElementById("discountModalCustomerNamesInput");
+    const idsInput = document.getElementById("discountIdsInput");
+    const namesInput = document.getElementById("discountCustomerNamesInput");
+
+    const closeModal = () => {
+        overlay?.classList.add("hidden");
+        overlay?.setAttribute("aria-hidden", "true");
+        chip?.setAttribute("aria-expanded", "false");
+        chip?.focus();
+    };
+
     if (chip) {
         chip.addEventListener("click", () => {
-            const expanded = panel && !panel.classList.contains("hidden");
-            if (panel) panel.classList.toggle("hidden", expanded);
-            chip.setAttribute("aria-expanded", String(!expanded));
-            if (!expanded && !checkoutPricingReady) void loadCheckoutPricing();
+            if (overlay) {
+                overlay.classList.remove("hidden");
+                overlay.setAttribute("aria-hidden", "false");
+            }
+            chip.setAttribute("aria-expanded", "true");
+            if (select) select.value = selectedCheckoutDiscount?._id || "";
+            if (modalIdsInput) modalIdsInput.value = idsInput?.value || "";
+            if (modalNamesInput) modalNamesInput.value = namesInput?.value || "";
+            const requiresIds = Boolean(selectedCheckoutDiscount?.requiresIdAndName);
+            fields?.classList.toggle("hidden", !requiresIds);
+            if (!checkoutPricingReady) void loadCheckoutPricing();
+            select?.focus();
         });
     }
 
-    const select = document.getElementById("checkoutDiscountSelect");
-    const fields = document.getElementById("checkoutDiscountFields");
     if (select) {
         select.addEventListener("change", () => {
             const nextDiscount = checkoutDiscountReferences.find(discount => String(discount._id) === select.value) || null;
-            if (nextDiscount && cart.length
-                && getCheckoutDiscountAllocation(cart, nextDiscount).eligibleUnits <= 0) {
-                select.value = "";
-                selectedCheckoutDiscount = null;
-                checkoutDiscountActive = false;
-                fields?.classList.add("hidden");
-                chip?.classList.remove("active");
-                const message = `Discount Not Applicable: None of the items in this order are eligible for ${nextDiscount.discountName}.`;
-                void showPosAlert({
-                    title: "Discount Not Applicable",
-                    icon: "fa-circle-exclamation",
-                    iconClass: "warning",
-                    bodyHtml: `<p class="pos-modal-note">${escapeHtml(message)}</p>`
-                });
-                renderCart();
-                return;
+            const nextRequiresIds = Boolean(nextDiscount?.requiresIdAndName);
+            fields?.classList.toggle("hidden", !nextRequiresIds);
+            if (!nextRequiresIds) {
+                if (modalIdsInput) modalIdsInput.value = "";
+                if (modalNamesInput) modalNamesInput.value = "";
             }
-            selectedCheckoutDiscount = nextDiscount;
-            checkoutDiscountActive = Boolean(selectedCheckoutDiscount);
-            lastCheckoutDiscountAlert = "";
-            const requiresIds = Boolean(selectedCheckoutDiscount?.requiresIdAndName);
-            if (fields) fields.classList.toggle("hidden", !requiresIds);
-            const idsInput = document.getElementById("discountIdsInput");
-            const namesInput = document.getElementById("discountCustomerNamesInput");
-            if (!requiresIds) {
-                if (idsInput) idsInput.value = "";
-                if (namesInput) namesInput.value = "";
-            }
-            const label = document.getElementById("checkoutDiscountLabel");
-            if (label) label.textContent = selectedCheckoutDiscount?.discountName || "Discount";
-            const summaryLabel = document.getElementById("discountSummaryLabel");
-            if (summaryLabel) summaryLabel.textContent = selectedCheckoutDiscount?.discountName || "Discount";
-            chip?.classList.toggle("active", Boolean(selectedCheckoutDiscount));
-            resetChangeCalculator();
-            renderCart();
-            showCheckoutDiscountExclusions();
         });
     }
-    ["discountIdsInput", "discountCustomerNamesInput"].forEach(id => {
-        document.getElementById(id)?.addEventListener("input", () => {
+
+    const applyButton = document.getElementById("checkoutDiscountApplyBtn");
+    applyButton?.addEventListener("click", () => {
+        const nextDiscount = checkoutDiscountReferences.find(discount => String(discount._id) === select?.value) || null;
+        if (nextDiscount && cart.length
+            && getCheckoutDiscountAllocation(cart, nextDiscount).eligibleUnits <= 0) {
+            const message = `Discount Not Applicable: None of the items in this order are eligible for ${nextDiscount.discountName}.`;
+            selectedCheckoutDiscount = null;
+            checkoutDiscountActive = false;
+            if (idsInput) idsInput.value = "";
+            if (namesInput) namesInput.value = "";
+            if (select) select.value = "";
+            if (modalIdsInput) modalIdsInput.value = "";
+            if (modalNamesInput) modalNamesInput.value = "";
+            chip?.classList.remove("active");
+            const label = document.getElementById("checkoutDiscountLabel");
+            if (label) label.textContent = "Discount";
+            const summaryLabel = document.getElementById("discountSummaryLabel");
+            if (summaryLabel) summaryLabel.textContent = "Discount";
+            resetChangeCalculator();
             renderCart();
-            updateChangeCalculator();
-        });
-    });
-    document.getElementById("discountIdsInput")?.addEventListener("change", () => {
+            closeModal();
+            void showPosAlert({
+                title: "Discount Not Applicable",
+                icon: "fa-circle-exclamation",
+                iconClass: "warning",
+                bodyHtml: `<p class="pos-modal-note">${escapeHtml(message)}</p>`
+            });
+            return;
+        }
+
+        selectedCheckoutDiscount = nextDiscount;
+        checkoutDiscountActive = Boolean(selectedCheckoutDiscount);
         lastCheckoutDiscountAlert = "";
+        const requiresIds = Boolean(selectedCheckoutDiscount?.requiresIdAndName);
+        if (requiresIds) {
+            if (idsInput) idsInput.value = modalIdsInput?.value || "";
+            if (namesInput) namesInput.value = modalNamesInput?.value || "";
+        } else {
+            if (idsInput) idsInput.value = "";
+            if (namesInput) namesInput.value = "";
+        }
+        const label = document.getElementById("checkoutDiscountLabel");
+        if (label) label.textContent = selectedCheckoutDiscount?.discountName || "Discount";
+        const summaryLabel = document.getElementById("discountSummaryLabel");
+        if (summaryLabel) summaryLabel.textContent = selectedCheckoutDiscount?.discountName || "Discount";
+        chip?.classList.toggle("active", Boolean(selectedCheckoutDiscount));
+        resetChangeCalculator();
+        renderCart();
+        closeModal();
         showCheckoutDiscountExclusions();
+    });
+
+    document.getElementById("checkoutDiscountCloseBtn")?.addEventListener("click", closeModal);
+    document.getElementById("checkoutDiscountCancelBtn")?.addEventListener("click", closeModal);
+    overlay?.addEventListener("click", event => {
+        if (event.target === overlay) closeModal();
+    });
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && overlay && !overlay.classList.contains("hidden")) {
+            closeModal();
+        }
     });
 }
 
@@ -2447,20 +2490,27 @@ function resetCheckoutDiscount() {
     checkoutDiscountActive = false;
     selectedCheckoutDiscount = null;
     const chip = document.getElementById("checkoutDiscountChip");
-    const panel = document.getElementById("checkoutDiscountPanel");
     const select = document.getElementById("checkoutDiscountSelect");
     const fields = document.getElementById("checkoutDiscountFields");
     const idsInput = document.getElementById("discountIdsInput");
     const namesInput = document.getElementById("discountCustomerNamesInput");
+    const modalOverlay = document.getElementById("checkoutDiscountModalOverlay");
+    const modalIdsInput = document.getElementById("discountModalIdsInput");
+    const modalNamesInput = document.getElementById("discountModalCustomerNamesInput");
     if (chip) {
         chip.setAttribute("aria-expanded", "false");
         chip.classList.remove("active");
     }
-    if (panel) panel.classList.add("hidden");
+    if (modalOverlay) {
+        modalOverlay.classList.add("hidden");
+        modalOverlay.setAttribute("aria-hidden", "true");
+    }
     if (select) select.value = "";
     if (fields) fields.classList.add("hidden");
     if (idsInput) idsInput.value = "";
     if (namesInput) namesInput.value = "";
+    if (modalIdsInput) modalIdsInput.value = "";
+    if (modalNamesInput) modalNamesInput.value = "";
     const label = document.getElementById("checkoutDiscountLabel");
     if (label) label.textContent = "Discount";
     const summaryLabel = document.getElementById("discountSummaryLabel");

@@ -8988,8 +8988,8 @@ body.dark .daily-setup-footer {
 
   .nav-links {
     flex: 1 1 auto;
-    justify-content: space-evenly;
-    gap: 0;
+    justify-content: flex-start;
+    gap: 12px;
     margin-top: 10px;
     min-height: 0;
     padding: 8px 0;
