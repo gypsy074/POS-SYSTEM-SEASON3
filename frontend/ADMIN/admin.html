@@ -10,7 +10,7 @@
     <meta name="apple-mobile-web-app-title" content="Season 3 POS" />
     <link rel="apple-touch-icon" href="/assets/pwa-icon-180.png" />
     <link rel="stylesheet" href="/js/pwa.css?v=5" />
-    <link rel="stylesheet" href="admin.css?v=79" />
+    <link rel="stylesheet" href="admin.css?v=80" />
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link
       rel="stylesheet"
@@ -1334,6 +1334,9 @@
                         two units, 0 = tracked but never consumed. Sales use
                       the available inventory stock directly.
                       </p>
+                      <p class="inventory-hint" id="invCashierStockPreview" aria-live="polite">
+                        Link a menu item to preview its available servings on the cashier menu.
+                      </p>
                       <div class="form-row-group form-row-wide">
                         <div class="inline-input">
                           <label>Status:</label>
@@ -1865,7 +1868,7 @@
     <script src="js/menu.js?v=48"></script>
     <script src="../js/passwordPolicy.js?v=4"></script>
     <script src="js/users.js?v=45"></script>
-    <script src="js/inventory.js?v=60"></script>
+    <script src="js/inventory.js?v=64"></script>
     <script src="js/restock.js?v=8"></script>
     <script src="js/audit.js?v=44"></script>
     <script src="js/settings.js?v=2"></script>

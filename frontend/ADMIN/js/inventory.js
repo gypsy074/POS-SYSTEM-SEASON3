@@ -66,18 +66,99 @@ function updateInventoryOpeningStockPreview() {
     const purchaseUnitSize = Number(document.getElementById("invPurchaseUnitSize")?.value);
     const openingQuantity = Number(document.getElementById("invOpeningPackageQuantity")?.value || 0);
     const inventoryUnit = document.getElementById("invUnit")?.value || "pcs";
+    const purchasePriceInput = document.getElementById("invPrice");
     const preview = document.getElementById("invOpeningStockPreview");
     if (!preview) return;
     if (!Number.isFinite(purchaseUnitSize) || purchaseUnitSize <= 0 || !Number.isFinite(openingQuantity)) {
         preview.textContent = "Enter a valid purchase quantity and package size to calculate opening stock.";
+        updateInventoryCashierStockPreview();
         return;
     }
     const openingStock = openingQuantity * purchaseUnitSize;
-    preview.textContent = `Opening stock: ${inventoryQuantityText(openingQuantity)} ${purchaseUnit} × ${inventoryQuantityText(purchaseUnitSize)} ${inventoryUnit} = ${inventoryQuantityText(openingStock)} ${inventoryUnit}.`;
+    const calculations = [
+        `Opening stock: ${inventoryQuantityText(openingQuantity)} ${purchaseUnit} × ${inventoryQuantityText(purchaseUnitSize)} ${inventoryUnit} = ${inventoryQuantityText(openingStock)} ${inventoryUnit}.`
+    ];
+    const purchasePrice = Number(purchasePriceInput?.value);
+    if (purchasePriceInput?.value.trim() !== "" && Number.isFinite(purchasePrice) && purchasePrice >= 0) {
+        calculations.push(`Cost per ${inventoryUnit}: ₱${(purchasePrice / purchaseUnitSize).toFixed(2)}.`);
+        calculations.push(`Opening purchase value: ₱${(purchasePrice * openingQuantity).toFixed(2)}.`);
+    }
+    preview.textContent = calculations.join(" ");
     const maxInput = document.getElementById("invStock");
     if (!selectedInventoryId && openingStock > Number(maxInput?.value || 0) && maxInput) {
         maxInput.value = String(openingStock);
     }
+    updateInventoryCashierStockPreview();
+}
+
+function updateInventoryCashierStockPreview() {
+    const preview = document.getElementById("invCashierStockPreview");
+    if (!preview) return;
+
+    const productIds = getLinkedProductIds();
+    if (!productIds.length) {
+        preview.textContent = "Cashier availability: this standalone supply will not affect menu item stock until it is linked to a menu item.";
+        return;
+    }
+
+    const purchaseUnitSize = Number(document.getElementById("invPurchaseUnitSize")?.value);
+    const openingQuantity = Number(document.getElementById("invOpeningPackageQuantity")?.value || 0);
+    const currentItem = selectedInventoryId
+        ? (allInventory || []).find(item => item._id === selectedInventoryId)
+        : null;
+    const supplyStock = selectedInventoryId
+        ? Number(currentItem?.stock || 0)
+        : openingQuantity * purchaseUnitSize;
+    const unitsInput = document.getElementById("invUnitsPerSale");
+    const unitsPerSale = unitsInput && unitsInput.value !== "" ? Number(unitsInput.value) : 1;
+    const maxStock = Number(document.getElementById("invStock")?.value || 0);
+    const threshold = Number(document.getElementById("invThreshold")?.value || 0);
+
+    if (!Number.isFinite(supplyStock) || supplyStock < 0
+        || !Number.isFinite(unitsPerSale) || unitsPerSale < 0
+        || !Number.isFinite(threshold) || threshold < 0) {
+        preview.textContent = "Enter valid stock and Units per Sale values to preview cashier availability.";
+        return;
+    }
+
+    const draftStatus = computeMenuStockStatus(supplyStock, maxStock, unitsPerSale, threshold);
+    const lines = productIds.map(productId => {
+        const otherStatuses = (allInventory || [])
+            .filter(item => item._id !== selectedInventoryId)
+            .filter(item => {
+                const linkedIds = Array.isArray(item.menuProductIds) && item.menuProductIds.length
+                    ? item.menuProductIds.map(String)
+                    : item.menuProductId ? [String(item.menuProductId)] : [];
+                return linkedIds.includes(productId);
+            })
+            .map(item => {
+                const stock = Math.max(0, Number(item.stock) || 0);
+                return computeMenuStockStatus(
+                    stock,
+                    getInventoryMaxStock(item, stock),
+                    item.unitsPerSale,
+                    item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock
+                );
+            });
+        const allStatuses = [...otherStatuses, draftStatus];
+        const availableServings = Math.max(0, Math.min(...allStatuses.map(status => status.saleableServings)));
+        const status = allStatuses.some(result => result.status === "Out of Stock")
+            ? "Out of Stock"
+            : allStatuses.some(result => result.status === "Low Stock")
+                ? "Low Stock"
+                : "Fresh / In Stock";
+        const product = (allProducts || []).find(item => String(item._id) === productId);
+        const productName = product?.name || "Menu item";
+        const limitedByOtherSupply = otherStatuses.some(result => result.saleableServings < draftStatus.saleableServings);
+        const limitText = limitedByOtherSupply
+            ? "; limited by another linked supply"
+            : "";
+        return `${productName}: ${inventoryQuantityText(availableServings)} servings (${status}${limitText}).`;
+    });
+
+    const inventoryUnit = document.getElementById("invUnit")?.value || "units";
+    const calculation = `This supply: ${inventoryQuantityText(draftStatus.usableSupply)} ${inventoryUnit} ÷ ${inventoryQuantityText(draftStatus.perSale)} ${inventoryUnit} per serving = ${inventoryQuantityText(draftStatus.saleableServings)} servings.`;
+    preview.textContent = `Estimated cashier menu availability — ${lines.join(" | ")} ${calculation} Other linked supplies can reduce the final count.`;
 }
 
 function resetInventoryFilters() {
@@ -169,23 +250,26 @@ function setupInventoryActionButtons() {
             showToast(`Could not load inventory units: ${err.message}`, "error");
         });
     }
-    const unitSelect = document.getElementById("invUnit");
-    const purchaseUnitName = document.getElementById("invPurchaseUnitName");
-    const purchaseUnitSize = document.getElementById("invPurchaseUnitSize");
-    const openingQuantity = document.getElementById("invOpeningPackageQuantity");
-    unitSelect?.addEventListener("change", () => {
-        updateInventoryPurchaseUnitHints();
+    const inventoryModal = document.getElementById("inventoryModalOverlay");
+    const refreshInventoryPreview = event => {
+        const fieldId = event.target?.id;
+        if (![
+            "invUnit",
+            "invPurchaseUnitName",
+            "invPurchaseUnitSize",
+            "invOpeningPackageQuantity",
+            "invPrice",
+            "invStock",
+            "invThreshold",
+            "invUnitsPerSale"
+        ].includes(fieldId)) return;
+        if (fieldId === "invUnit" || fieldId === "invPurchaseUnitName" || fieldId === "invPurchaseUnitSize") {
+            updateInventoryPurchaseUnitHints();
+        }
         updateInventoryOpeningStockPreview();
-    });
-    purchaseUnitName?.addEventListener("input", () => {
-        updateInventoryPurchaseUnitHints();
-        updateInventoryOpeningStockPreview();
-    });
-    purchaseUnitSize?.addEventListener("input", () => {
-        updateInventoryPurchaseUnitHints();
-        updateInventoryOpeningStockPreview();
-    });
-    openingQuantity?.addEventListener("input", updateInventoryOpeningStockPreview);
+    };
+    inventoryModal?.addEventListener("input", refreshInventoryPreview);
+    inventoryModal?.addEventListener("change", refreshInventoryPreview);
     updateInventoryPurchaseUnitHints();
     updateInventoryOpeningStockPreview();
     const itemTypeInput = document.getElementById("invItemType");
@@ -456,13 +540,10 @@ function setupCategoryDropdowns() {
     const editableMenu = categoryDropdown.querySelector(".category-dropdown-menu");
     const categoryArrow = categoryDropdown.querySelector(".category-dropdown-arrow");
     const renderEditableOptions = () => {
-        const query = categoryInput.value.trim().toLowerCase();
         const categories = getInventoryCategories();
         const current = categoryInput.value.trim();
         if (current && !categories.includes(current)) categories.push(current);
-        renderOptions(editableMenu, categories.filter(category =>
-            !query || category.toLowerCase().includes(query)
-        ), categoryInput.value.trim());
+        renderOptions(editableMenu, categories, current);
     };
     const openEditable = () => {
         renderEditableOptions();
@@ -522,6 +603,7 @@ function setLinkedProductIds(ids) {
     const hidden = document.getElementById("invLinkedProducts");
     if (hidden) hidden.value = JSON.stringify(ids || []);
     renderLinkedTags();
+    updateInventoryCashierStockPreview();
 }
 
 function renderLinkedTags() {
@@ -733,6 +815,7 @@ function selectInventoryRow(item) {
         : "";
     if (batchIdInput) batchIdInput.value = latestBatch?._id || "";
     updateInventoryRotationRule();
+    updateInventoryCashierStockPreview();
 
     updateInventoryButtonStates(true);
 
