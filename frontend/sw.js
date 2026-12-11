@@ -1,4 +1,4 @@
-const CACHE_NAME = "season3-pwa-v21";
+const CACHE_NAME = "season3-pwa-v24";
 const APP_SHELL = [
     "/",
     "/login.html",
@@ -19,12 +19,12 @@ const APP_SHELL = [
     "/css/cup-transition.css",
     "/CASHIER/pos.html",
     "/CASHIER/pos.css?v=10",
-    "/CASHIER/pos.js?v=17",
+    "/CASHIER/pos.js?v=19",
     "/CASHIER/sw.js",
     "/ADMIN/admin.html",
     "/ADMIN/admin.css",
     "/ADMIN/js/account.js",
-    "/js/lottie-anim.js",
+    "/js/lottie-anim.js?v=2",
     "/vendor/lottie.min.js",
     "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
 ];

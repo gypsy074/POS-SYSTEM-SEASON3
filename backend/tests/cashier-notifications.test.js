@@ -206,28 +206,85 @@ describe('cashier notifications and menu search', () => {
         expect(panel.innerHTML).not.toContain('Out of stock');
     });
 
+    test('a low-stock alert stays unread until stock rises above the threshold', async () => {
+        const { context, panel, panelListeners } = createCashierContext({ withNotificationPanel: true });
+        await loadMenu(context, [{
+            _id: 'low-stock',
+            name: 'Low stock item',
+            category: 'Food',
+            stock: 5,
+            lowStockThreshold: 5
+        }]);
+        context.testStock = 5;
+        context.productStock = () => context.testStock;
+        context.isCashierNotificationSoldOut = (_, stock) => stock <= 0;
+        context.markCashierNotificationsRead = jest.fn();
+        context.dismissSeenNotifications = jest.fn();
+        context.closeCashierNotificationDropdown = jest.fn();
+        context.displayCategoryItems = jest.fn();
+
+        vm.runInContext(`
+            cashierNotificationState.readKeys.add('menu-stock:low-stock:low');
+            syncCashierNotifications();
+        `, context);
+
+        expect(panel.innerHTML).toContain('1 unread');
+        expect(panel.innerHTML).toContain('data-persistent-unread="true"');
+        expect(panel.innerHTML).toContain('notification-alert-row is-unread');
+
+        const notification = {
+            dataset: {
+                notificationKey: 'menu-stock:low-stock:low',
+                productId: 'low-stock',
+                persistentUnread: 'true'
+            }
+        };
+        await panelListeners.get('click')({
+            target: {
+                closest(selector) {
+                    return selector.startsWith('a[') ? null : notification;
+                }
+            }
+        });
+
+        expect(context.markCashierNotificationsRead).not.toHaveBeenCalled();
+
+        context.testStock = 20;
+        vm.runInContext('syncCashierNotifications();', context);
+
+        expect(panel.innerHTML).toContain('0 unread');
+        expect(panel.innerHTML).not.toContain('Low stock — Low stock item');
+    });
+
     test('cashier stock alert has no restock action or Admin navigation', async () => {
         const { context, panel, panelListeners } = createCashierContext({ withNotificationPanel: true });
         context.markCashierNotificationsRead = jest.fn().mockResolvedValue(undefined);
         context.window.location.href = '/CASHIER/pos.html';
 
         vm.runInContext(`
+            allInventoryItems = [{
+                _id: 'inventory-1',
+                stock: 4,
+                lowStockThreshold: 5,
+                unit: 'kg'
+            }];
             cashierNotificationState.replenishmentNotifications = [{
                 id: 'alert-1',
                 itemId: 'inventory-1',
                 inventoryId: 'inventory-1',
                 itemKind: 'Inventory',
                 itemName: 'Baked Rice',
-                remainingStock: 4,
+                remainingStock: 1,
                 threshold: 5,
                 title: 'Replenishment needed — Baked Rice',
-                body: '4 remaining · reorder point 5'
+                body: '1 remaining · reorder point 5'
             }];
             renderCashierNotificationPanel([], []);
         `, context);
 
         expect(panel.innerHTML).toContain('Stock running low — Baked Rice');
-        expect(panel.innerHTML).toContain('4 left · alert at 5');
+        expect(panel.innerHTML).toContain('4 kg left · alert at 5 kg');
+        expect(panel.innerHTML).not.toContain('1 kg left');
         expect(panel.innerHTML).toContain('data-replenishment-event-id="alert-1"');
         expect(panel.innerHTML).not.toContain('notification-replenish-action');
         expect(panel.innerHTML).not.toContain('Add stock');
@@ -236,7 +293,8 @@ describe('cashier notifications and menu search', () => {
         const notification = {
             dataset: {
                 notificationKey: 'replenishment:alert-1',
-                replenishmentEventId: 'alert-1'
+                replenishmentEventId: 'alert-1',
+                persistentUnread: 'true'
             }
         };
         await panelListeners.get('click')({
@@ -245,8 +303,44 @@ describe('cashier notifications and menu search', () => {
             }
         });
 
-        expect(context.markCashierNotificationsRead).toHaveBeenCalledWith(['replenishment:alert-1']);
+        expect(context.markCashierNotificationsRead).not.toHaveBeenCalled();
         expect(context.window.location.href).toBe('/CASHIER/pos.html');
-        expect(vm.runInContext('cashierNotificationState.replenishmentNotifications.length', context)).toBe(0);
+        expect(vm.runInContext('cashierNotificationState.replenishmentNotifications.length', context)).toBe(1);
+        expect(panel.innerHTML).toContain('1 unread');
+
+        vm.runInContext('allInventoryItems[0].stock = 10;', context);
+        vm.runInContext('renderCashierNotificationPanel([], []);', context);
+
+        expect(panel.innerHTML).toContain('0 unread');
+        expect(panel.innerHTML).not.toContain('Stock running low — Baked Rice');
+    });
+
+    test('a saved menu alert is hidden when current stock is above its threshold', () => {
+        const { context, panel } = createCashierContext({ withNotificationPanel: true });
+
+        vm.runInContext(`
+            allProducts = [{
+                _id: 'baked-rice',
+                name: 'Baked Rice (chicken)',
+                category: 'Rice Meals',
+                stock: 125,
+                lowStockThreshold: 5
+            }];
+            allInventoryItems = [];
+            cashierNotificationState.replenishmentNotifications = [{
+                id: 'stale-alert',
+                itemId: 'baked-rice',
+                productId: 'baked-rice',
+                itemKind: 'Menu',
+                itemName: 'Baked Rice (chicken)',
+                remainingStock: 4,
+                threshold: 5
+            }];
+            renderCashierNotificationPanel([], []);
+        `, context);
+
+        expect(panel.innerHTML).toContain('0 unread');
+        expect(panel.innerHTML).not.toContain('Stock running low — Baked Rice');
+        expect(panel.innerHTML).not.toContain('4 left');
     });
 });

@@ -32,6 +32,8 @@ session. It is not a complete historical changelog for the entire project.
 - Cashier out-of-stock alerts remain unread even after being opened, and stop counting as unread when the item is restocked.
 - Cashier menu search now looks across all menu items regardless of the selected category; clearing the search restores the selected category view.
 - Cashier search now highlights the category of the first matching result. Stock alerts use plain wording, and the Cashier notification no longer offers or navigates to the Admin restock action.
+- Cashier replenishment history is reconciled against current menu and inventory stock before display; resolved alerts are hidden and active quantities show the correct unit. Active low-stock and out-of-stock alerts remain unread until stock rises above the threshold.
+- The empty-cart illustration now refreshes its colors immediately when switching between light and dark mode.
 - A repeated low-stock alert for the same item and stock status can remain marked read: the UI reuses a status-based key and deduplicates real-time events by item. This edge case was identified during review and has not been fixed.
 
 ## Validation performed
@@ -41,7 +43,7 @@ session. It is not a complete historical changelog for the entire project.
 - Live inventory preview input checks passed for package quantity, units per sale, linked-supply limits, and out-of-stock status.
 - Server startup and root-page HTTP probe passed.
 - JavaScript syntax checks and `git diff --check` passed after merging `origin/main`.
-- Cashier menu-search and notification regression tests passed, including category highlighting, out-of-stock unread persistence, and removal of the Cashier restock action.
+- Cashier notification/search regression tests and cart-illustration theme test passed, including category highlighting, persistent active alerts, resolved-alert filtering, current inventory units, removal of the Cashier restock action, and light/dark cart illustration colors.
 
 ## Related files
 

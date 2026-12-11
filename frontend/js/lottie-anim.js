@@ -9,6 +9,8 @@
 (function () {
     const LIB_URL = "../vendor/lottie.min.js";
     let libPromise = null;
+    const mountedAnimations = new WeakMap();
+    const mountTokens = new WeakMap();
 
     function loadLib() {
         if (window.lottie && typeof window.lottie.loadAnimation === "function") {
@@ -168,23 +170,31 @@
 
     /* ---- mounting helpers ---- */
 
-    async function mountInto(container, dataFactory) {
-        if (!container || container.dataset.lottie === "1") return;
+    async function mountInto(container, dataFactory, options = {}) {
+        const replace = options.replace === true;
+        if (!container || (!replace && container.dataset.lottie === "1")) return;
         try {
             await loadLib();
         } catch (err) {
             return; // offline / blocked → static fallback stays
         }
-        if (!container.isConnected || container.dataset.lottie === "1") return;
+        if (!container.isConnected || (options.isCurrent && !options.isCurrent())) return;
+        if (!replace && container.dataset.lottie === "1") return;
+        if (replace) {
+            mountedAnimations.get(container)?.destroy();
+            mountedAnimations.delete(container);
+            container.innerHTML = "";
+        }
         container.dataset.lottie = "1";
         try {
-            window.lottie.loadAnimation({
+            const animation = window.lottie.loadAnimation({
                 container,
                 renderer: "svg",
                 loop: true,
                 autoplay: true,
                 animationData: dataFactory()
             });
+            mountedAnimations.set(container, animation);
         } catch (err) {
             delete container.dataset.lottie;
         }
@@ -208,11 +218,20 @@
     }
 
     function mountCartEmpty(el) {
+        if (!el) return;
         const dark = document.body.classList.contains("dark");
+        const theme = dark ? "dark" : "light";
+        if (el.dataset.lottieTheme === theme && el.dataset.lottie === "1") return;
+        el.dataset.lottieTheme = theme;
+        const token = (mountTokens.get(el) || 0) + 1;
+        mountTokens.set(el, token);
         // Dark-brown strokes vanish on the dark drawer — use the light accent there.
         const strokeRgb = dark ? [0.761, 0.565, 0.369, 1] : [0.42, 0.31, 0.231, 1];
         const bodyRgb = dark ? [0.18, 0.153, 0.125, 1] : [0.992, 0.953, 0.922, 1];
-        mountInto(el, () => cartData(strokeRgb, bodyRgb));
+        return mountInto(el, () => cartData(strokeRgb, bodyRgb), {
+            replace: true,
+            isCurrent: () => mountTokens.get(el) === token
+        });
     }
 
     // Menu loading state. The loader lives inside #menuGrid, so the next

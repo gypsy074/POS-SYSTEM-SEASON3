@@ -724,6 +724,9 @@ function setupCashierDarkMode() {
     const apply = dark => {
         document.body.classList.toggle("dark", dark);
         if (icon) icon.className = dark ? "fa-solid fa-sun" : "fa-solid fa-moon";
+        document.querySelectorAll(".cart-empty-lottie").forEach(el => {
+            window.PosLottie?.mountCartEmpty(el);
+        });
     };
 
     apply(localStorage.getItem("posDarkMode") === "1");
@@ -1215,6 +1218,31 @@ function cashierReplenishmentEntityKey(notification) {
     return `replenishment-item:${notification.itemKind || (notification.inventoryId ? "Inventory" : "Menu")}:${itemId}`;
 }
 
+function getCurrentCashierReplenishmentStatus(notification) {
+    const itemId = String(notification.itemId || notification.inventoryId || notification.productId || "");
+    const itemKind = notification.itemKind || (notification.productId && !notification.inventoryId ? "Menu" : "Inventory");
+
+    if (itemKind === "Menu") {
+        const product = allProducts.find(item => String(item._id) === itemId);
+        if (!product) return null;
+        const stock = getComputedProductStock(product);
+        const threshold = Math.max(0, Number(product.lowStockThreshold ?? notification.threshold ?? 10) || 0);
+        const outOfStock = String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
+        if (!outOfStock && stock > threshold) return null;
+        return { stock, threshold, unit: "servings", outOfStock };
+    }
+
+    const item = allInventoryItems.find(entry => String(entry._id) === itemId);
+    if (!item) return null;
+    const stock = Math.max(0, Number(item.stock) || 0);
+    const threshold = Math.max(0, Number(
+        item.lowStockThreshold ?? item.reorderThreshold ?? item.minStock ?? notification.threshold
+    ) || 0);
+    const outOfStock = String(item.status || "").toLowerCase() === "out of stock" || stock <= 0;
+    if (!outOfStock && stock > threshold) return null;
+    return { stock, threshold, unit: String(item.unit || "units"), outOfStock };
+}
+
 function loadCashierNotificationReadState() {
     const state = cashierNotificationState;
     if (state.readStateLoaded || state.readStatePromise) return;
@@ -1335,6 +1363,7 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
             entityKey: `replenishment-item:Menu:${product._id}`,
             productId: product._id,
             criticalActive: soldOut,
+            persistentUnread: true,
             cls: soldOut ? "notification-item-danger" : "notification-item-warning",
             icon: soldOut ? "fa-box-open" : "fa-triangle-exclamation",
             title: `${soldOut ? "Out of stock" : "Low stock"} — ${product.name}`,
@@ -1354,23 +1383,14 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
     });
 
     cashierNotificationState.replenishmentNotifications.forEach(notification => {
-        const remainingStock = Number(notification.remainingStock);
-        const threshold = Number(notification.threshold);
-        const hasRemainingStock = notification.remainingStock !== null
-            && notification.remainingStock !== undefined
-            && Number.isFinite(remainingStock);
-        const hasThreshold = notification.threshold !== null
-            && notification.threshold !== undefined
-            && Number.isFinite(threshold);
+        const currentStatus = getCurrentCashierReplenishmentStatus(notification);
+        if (!currentStatus) return;
         const itemName = String(notification.itemName || "").trim();
         const title = itemName
-            ? `${hasRemainingStock && remainingStock <= 0 ? "Out of stock" : "Stock running low"} — ${itemName}`
+            ? `${currentStatus.outOfStock ? "Out of stock" : "Stock running low"} — ${itemName}`
             : String(notification.title || "Stock running low").replace(/^Replenishment needed/i, "Stock running low");
-        const sub = hasRemainingStock && hasThreshold
-            ? `${remainingStock} left · alert at ${threshold}`
-            : String(notification.body || "")
-                .replace(/\b(\d+)\s+remaining\b/gi, "$1 left")
-                .replace(/\breorder point\b/gi, "alert at");
+        const unit = currentStatus.unit ? ` ${currentStatus.unit}` : "";
+        const sub = `${currentStatus.stock}${unit} left · alert at ${currentStatus.threshold}${unit}`;
         entries.push({
             key: `replenishment:${notification.id}`,
             entityKey: cashierReplenishmentEntityKey(notification),
@@ -1378,6 +1398,8 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
             productId: notification.productId,
             cls: "notification-item-warning",
             icon: "fa-boxes-stacked",
+            criticalActive: currentStatus.outOfStock,
+            persistentUnread: true,
             title,
             sub
         });
@@ -1390,7 +1412,7 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         seenKeys.add(identity);
         return true;
     });
-    const isEntryRead = entry => !entry.criticalActive && cashierNotificationState.readKeys.has(entry.key);
+    const isEntryRead = entry => !entry.persistentUnread && cashierNotificationState.readKeys.has(entry.key);
     const unreadCount = uniqueEntries.filter(entry => !isEntryRead(entry)).length;
     panel.innerHTML = `
         <div class="notification-panel-header">
@@ -1402,7 +1424,7 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
             return `
             <div class="notification-alert-row${isRead ? " is-read" : " is-unread"}${entry.criticalActive ? " is-active" : ""}">
                 <button type="button" class="notification-item ${entry.cls}" data-notification-key="${escapeHtml(entry.key)}" ${entry.productId ? `data-product-id="${escapeHtml(entry.productId)}"` : ""}
-                    ${entry.criticalActive ? 'data-persistent-unread="true"' : ""}
+                    ${entry.persistentUnread ? 'data-persistent-unread="true"' : ""}
                     ${entry.eventId ? `data-replenishment-event-id="${escapeHtml(entry.eventId)}"` : ""}
                     aria-label="${escapeHtml(entry.title)}${isRead ? ", read" : ", unread"}">
                     <i class="fa-solid ${entry.icon}"></i>
@@ -1429,7 +1451,7 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
             if (notification.dataset.persistentUnread !== "true") {
                 await markCashierNotificationsRead([notification.dataset.notificationKey]);
             }
-            if (notification.dataset.replenishmentEventId) {
+            if (notification.dataset.replenishmentEventId && notification.dataset.persistentUnread !== "true") {
                 cashierNotificationState.replenishmentNotifications =
                     cashierNotificationState.replenishmentNotifications.filter(item =>
                         String(item.id) !== notification.dataset.replenishmentEventId
