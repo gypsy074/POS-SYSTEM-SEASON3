@@ -2355,6 +2355,47 @@ describe('String _id compatibility', () => {
         await mongoose.connection.db.collection(collection).insertOne(doc);
     }
 
+    test('inventory with a string _id can be edited and restocked', async () => {
+        await insertRaw('inventoryitems', {
+            _id: STRING_ID,
+            productName: 'String-Id Supply',
+            category: 'Test Supplies',
+            unit: 'pcs',
+            price: 10,
+            stock: 5,
+            maxStock: 50,
+            purchaseUnitName: 'unit',
+            purchaseUnitSize: 1,
+            itemType: 'Perishable',
+            rotationRule: 'FEFO',
+            storageLocation: 'Main Storage',
+            supplierName: '',
+            minStock: 1,
+            lowStockThreshold: 1,
+            reorderThreshold: 1,
+            unitsPerSale: 1,
+            status: 'Available'
+        });
+
+        const edited = await request(app)
+            .put(`/api/inventory/${STRING_ID}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ price: 15 });
+        expect(edited.status).toBe(200);
+        expect(Number(edited.body.price)).toBe(15);
+
+        const restocked = await request(app)
+            .post(`/api/inventory/${STRING_ID}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ goodQuantity: 2, unitCost: 6 });
+        expect(restocked.status).toBe(200);
+        expect(Number(restocked.body.stock)).toBe(7);
+
+        const stored = await mongoose.connection.db.collection('inventoryitems').findOne({ _id: STRING_ID });
+        expect(stored.price).toBe(15);
+        expect(stored.stock).toBe(7);
+    });
+
     test('product with a string _id is updated and deleted by id', async () => {
         await insertRaw('products', {
             _id: STRING_ID,

@@ -1081,7 +1081,7 @@ async function updateInventoryItem() {
         throw new Error(errorPayload?.error || "Failed to update inventory item.");
     } catch (err) {
         console.error("❌ Inventory update pipeline error:", err);
-        showToast("Failed to update inventory item.", "error");
+        showToast(`Failed to update inventory item: ${err.message || "Please try again."}`, "error");
     }
 }
 

@@ -1018,6 +1018,17 @@ async function usableInventoryQuantity(item) {
     return usableQuantityFromBatches(item, await ensureInventoryBatchCoverage(item));
 }
 
+async function updateInventoryItemFields(item, fields) {
+    const updated = await InventoryItem.findOneAndUpdate(
+        idMatchFilter(item._id),
+        { $set: fields },
+        { new: true, runValidators: true }
+    );
+    if (!updated) throw new Error('Inventory item no longer exists.');
+    item.set(fields);
+    return item;
+}
+
 async function migrateLegacyKitchenStock() {
     const inventoryCollection = mongoose.connection.db.collection('inventoryitems');
     const legacyItems = await inventoryCollection.find({ kitchenStock: { $exists: true } }).toArray();
@@ -1115,10 +1126,11 @@ async function restoreInventoryBatchDeductions(deductions) {
 }
 
 async function refreshInventoryStock(item) {
-    item.stock = await usableInventoryQuantity(item);
-    item.status = item.stock > 0 ? 'Available' : 'Sold Out';
-    await item.save();
-    return item;
+    const stock = await usableInventoryQuantity(item);
+    return updateInventoryItemFields(item, {
+        stock,
+        status: stock > 0 ? 'Available' : 'Sold Out'
+    });
 }
 
 async function createInventoryBatch(item, options = {}) {
@@ -3212,6 +3224,7 @@ app.put('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, re
         const productStockBefore = await snapshotMenuStock(affectedProductIds);
         const inventoryStockBefore = await snapshotInventoryUsableStock([existing]);
         const updated = await InventoryItem.findOneAndUpdate(idMatchFilter(req.params.id), { $set: update }, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Inventory item no longer exists.' });
         const trackedStock = await usableInventoryQuantity(existing);
         if (update.stock > trackedStock) {
             await createInventoryBatch(updated, {
@@ -3255,7 +3268,7 @@ app.delete('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req,
 app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async (req, res) => {
     try {
         if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid inventory id' });
-        const item = await InventoryItem.findOne(idMatchFilter(req.params.id));
+        let item = await InventoryItem.findOne(idMatchFilter(req.params.id));
         if (!item) return res.status(404).json({ error: 'Inventory item not found' });
         const body = req.body || {};
         const capacityBefore = inventoryMaxStock(item);
@@ -3323,7 +3336,15 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
         if (body.supplierName !== undefined) {
             item.supplierName = String(body.supplierName || '').trim().slice(0, 120);
         }
-        await item.save();
+        item = await updateInventoryItemFields(item, {
+            purchaseUnitName: item.purchaseUnitName,
+            purchaseUnitSize: item.purchaseUnitSize,
+            price: item.price,
+            itemType: item.itemType,
+            rotationRule: item.rotationRule,
+            storageLocation: item.storageLocation,
+            supplierName: item.supplierName
+        });
         let batch = null;
         if (goodQuantity > 0) {
             batch = await createInventoryBatch(item, {
@@ -3357,8 +3378,9 @@ app.post('/api/inventory/:id/restock', authRequired(['Admin', 'Manager']), async
         }
         const updated = await refreshInventoryStock(item);
         const usableSupply = Number(updated.stock || 0);
-        if (usableSupply > capacityBefore) updated.maxStock = usableSupply;
-        await updated.save();
+        if (usableSupply > capacityBefore) {
+            await updateInventoryItemFields(updated, { maxStock: usableSupply });
+        }
         const received = goodQuantity + defectiveQuantity;
         writeLog('inventory.receive', req.user.username, req.params.id,
             `Received "${updated.productName}": ${goodQuantity} good, ${defectiveQuantity} defective` +
