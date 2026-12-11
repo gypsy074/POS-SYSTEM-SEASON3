@@ -785,17 +785,6 @@ body.banner-visible .app-container {
   color: #2e7d32;
 }
 
-.notification-replenish-action {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: #e9f5ec;
-  color: #237a3b;
-  font-size: 0.7rem;
-  font-weight: 700;
-}
-
 button.notification-item {
   width: 100%;
   border: 0;
@@ -1798,7 +1787,6 @@ qty-pill {
   min-width: 0;
 }
 
-.notification-replenish-action,
 .enable-desktop-alerts {
   display: inline-flex;
   align-items: center;

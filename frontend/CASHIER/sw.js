@@ -5,12 +5,12 @@
    connection returns.
    ========================================================================== */
 
-const CACHE_NAME = 'pos-shell-v18';
+const CACHE_NAME = 'pos-shell-v22';
 
 const APP_SHELL = [
     './pos.html',
-    './pos.css?v=3',
-    './pos.js?v=8',
+    './pos.css?v=10',
+    './pos.js?v=17',
     './sw.js',
     '../assets/logo.png',
     '../js/lottie-anim.js',

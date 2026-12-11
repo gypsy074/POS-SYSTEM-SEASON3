@@ -3,6 +3,7 @@
 const API_BASE_URL = getApiBaseUrl();
 let allInventoryItems = [];
 let allProducts = [];
+let cashierProductSnapshotLoaded = false;
 let bestSellingCounts = {};
 let activeCategory = "Best Selling Item";
 let cart = [];
@@ -1096,8 +1097,14 @@ async function refreshCashierProducts() {
             throw new Error("Failed to fetch cashier menu and stock data");
         }
 
-        allProducts = await prodRes.json();
-        allInventoryItems = await invRes.json();
+        const products = await prodRes.json();
+        const inventory = await invRes.json();
+        if (!Array.isArray(products) || !Array.isArray(inventory)) {
+            throw new Error("Cashier menu or inventory response was not a list");
+        }
+        allProducts = products;
+        allInventoryItems = inventory;
+        cashierProductSnapshotLoaded = true;
 
         await refreshBestSellingCounts();
         try {
@@ -1119,6 +1126,7 @@ async function refreshCashierProducts() {
                 const cached = JSON.parse(localStorage.getItem(PRODUCTS_CACHE_KEY) || "[]");
                 if (Array.isArray(cached) && cached.length) {
                     allProducts = cached;
+                    cashierProductSnapshotLoaded = true;
                     renderCategoryTabs();
                     displayCategoryItems(activeCategory, "");
                     buildWasteProductSearch();
@@ -1275,6 +1283,10 @@ function saveSeenProductIds() {
 function syncCashierNotifications() {
     const state = cashierNotificationState;
     if (!state.readStateLoaded) loadCashierNotificationReadState();
+    if (!cashierProductSnapshotLoaded) {
+        renderCashierNotificationPanel([], []);
+        return;
+    }
     const seenIds = state.initialized ? state.seenIds : restoreSeenProductIds();
     const currentIds = new Set(allProducts.map(product => product._id));
 
@@ -1342,16 +1354,32 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
     });
 
     cashierNotificationState.replenishmentNotifications.forEach(notification => {
+        const remainingStock = Number(notification.remainingStock);
+        const threshold = Number(notification.threshold);
+        const hasRemainingStock = notification.remainingStock !== null
+            && notification.remainingStock !== undefined
+            && Number.isFinite(remainingStock);
+        const hasThreshold = notification.threshold !== null
+            && notification.threshold !== undefined
+            && Number.isFinite(threshold);
+        const itemName = String(notification.itemName || "").trim();
+        const title = itemName
+            ? `${hasRemainingStock && remainingStock <= 0 ? "Out of stock" : "Stock running low"} — ${itemName}`
+            : String(notification.title || "Stock running low").replace(/^Replenishment needed/i, "Stock running low");
+        const sub = hasRemainingStock && hasThreshold
+            ? `${remainingStock} left · alert at ${threshold}`
+            : String(notification.body || "")
+                .replace(/\b(\d+)\s+remaining\b/gi, "$1 left")
+                .replace(/\breorder point\b/gi, "alert at");
         entries.push({
             key: `replenishment:${notification.id}`,
             entityKey: cashierReplenishmentEntityKey(notification),
             eventId: notification.id,
             productId: notification.productId,
-            inventoryId: notification.inventoryId || notification.itemId,
             cls: "notification-item-warning",
             icon: "fa-boxes-stacked",
-            title: notification.title,
-            sub: notification.body
+            title,
+            sub
         });
     });
 
@@ -1362,24 +1390,24 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
         seenKeys.add(identity);
         return true;
     });
-    const unreadCount = uniqueEntries.filter(entry => !cashierNotificationState.readKeys.has(entry.key)).length;
+    const isEntryRead = entry => !entry.criticalActive && cashierNotificationState.readKeys.has(entry.key);
+    const unreadCount = uniqueEntries.filter(entry => !isEntryRead(entry)).length;
     panel.innerHTML = `
         <div class="notification-panel-header">
             <strong>Notifications <span>${unreadCount} unread</span></strong>
         </div>
         ${uniqueEntries.length
         ? uniqueEntries.map(entry => {
-            const isRead = cashierNotificationState.readKeys.has(entry.key);
+            const isRead = isEntryRead(entry);
             return `
             <div class="notification-alert-row${isRead ? " is-read" : " is-unread"}${entry.criticalActive ? " is-active" : ""}">
                 <button type="button" class="notification-item ${entry.cls}" data-notification-key="${escapeHtml(entry.key)}" ${entry.productId ? `data-product-id="${escapeHtml(entry.productId)}"` : ""}
-                    ${entry.inventoryId ? `data-inventory-id="${escapeHtml(entry.inventoryId)}"` : ""}
+                    ${entry.criticalActive ? 'data-persistent-unread="true"' : ""}
                     ${entry.eventId ? `data-replenishment-event-id="${escapeHtml(entry.eventId)}"` : ""}
                     aria-label="${escapeHtml(entry.title)}${isRead ? ", read" : ", unread"}">
                     <i class="fa-solid ${entry.icon}"></i>
                     <div><strong>${escapeHtml(entry.title)}</strong><span>${escapeHtml(entry.sub)}</span></div>
                 </button>
-                ${entry.inventoryId ? `<a class="notification-replenish-action" data-notification-key="${escapeHtml(entry.key)}" href="../ADMIN/admin.html?focusInventory=${encodeURIComponent(entry.inventoryId)}&amp;receiveStock=1">Replenish</a>` : ""}
             </div>
         `;
         }).join("")
@@ -1396,25 +1424,16 @@ function renderCashierNotificationPanel(lowStockItems, newItems) {
     if (!panel.dataset.notificationActionsBound) {
         panel.dataset.notificationActionsBound = "true";
         panel.addEventListener("click", async event => {
-            const replenishLink = event.target.closest("a[data-notification-key]");
-            if (replenishLink) {
-                event.preventDefault();
-                await markCashierNotificationsRead([replenishLink.dataset.notificationKey]);
-                window.location.href = replenishLink.href;
-                return;
-            }
-            const notification = event.target.closest(".notification-item[data-product-id], .notification-item[data-inventory-id]");
+            const notification = event.target.closest(".notification-item[data-product-id], .notification-item[data-replenishment-event-id]");
             if (!notification) return;
-            await markCashierNotificationsRead([notification.dataset.notificationKey]);
+            if (notification.dataset.persistentUnread !== "true") {
+                await markCashierNotificationsRead([notification.dataset.notificationKey]);
+            }
             if (notification.dataset.replenishmentEventId) {
                 cashierNotificationState.replenishmentNotifications =
                     cashierNotificationState.replenishmentNotifications.filter(item =>
                         String(item.id) !== notification.dataset.replenishmentEventId
                     );
-            }
-            if (notification.dataset.inventoryId) {
-                window.location.href = `../ADMIN/admin.html?focusInventory=${encodeURIComponent(notification.dataset.inventoryId)}&receiveStock=1`;
-                return;
             }
             const product = allProducts.find(item => String(item._id) === notification.dataset.productId);
             if (!product) return;
@@ -1844,9 +1863,6 @@ function isCashierNotificationSoldOut(product, stock = productStock(product)) {
 }
 
 function displayCategoryItems(category, searchTerm = "", animate = true, preserveScroll = false) {
-    activeCategory = category;
-    renderCategoryTabs();
-
     const grid = document.getElementById("menuGrid");
     if (!grid) {
         return;
@@ -1854,10 +1870,12 @@ function displayCategoryItems(category, searchTerm = "", animate = true, preserv
     const previousScrollTop = preserveScroll ? grid.scrollTop : 0;
 
     const normalizedSearch = searchTerm.trim().toLowerCase();
-    const categoryProducts = allProducts.filter(product =>
-        category === "Best Selling Item" || category === "All" || !category || product.category === category
-    );
-    let products = category === "Best Selling Item"
+    const categoryProducts = normalizedSearch
+        ? allProducts
+        : allProducts.filter(product =>
+            category === "Best Selling Item" || category === "All" || !category || product.category === category
+        );
+    let products = !normalizedSearch && category === "Best Selling Item"
         ? getTopSellingProducts(categoryProducts)
         : categoryProducts;
     products = products.filter(product => !normalizedSearch
@@ -1875,6 +1893,13 @@ function displayCategoryItems(category, searchTerm = "", animate = true, preserv
     } else {
         products.sort((a, b) => (productIsSoldOut(a) ? 1 : 0) - (productIsSoldOut(b) ? 1 : 0));
     }
+
+    if (normalizedSearch && products.length) {
+        activeCategory = products.find(product => product.category)?.category || category;
+    } else {
+        activeCategory = category;
+    }
+    renderCategoryTabs();
 
     // Card-by-card transition: new cards unfold one by one immediately
     // (Android-style staggered list) — for category switches, search typing
