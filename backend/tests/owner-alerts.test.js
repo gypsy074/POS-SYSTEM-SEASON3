@@ -158,8 +158,22 @@ describe('test email endpoint', () => {
         const product = await request(app)
             .post('/api/products')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ name: 'TestSummaryPreviewItem', price: 125, stock: 20, category: 'Test', lowStockThreshold: 2 });
+            .send({ name: 'TestSummaryPreviewItem', price: 125, category: 'Test', lowStockThreshold: 2 });
         expect(product.status).toBe(201);
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestSummaryPreviewItem Supply',
+                category: 'Test Supplies',
+                price: 1,
+                stock: 20,
+                maxStock: 20,
+                lowStockThreshold: 2,
+                unitsPerSale: 1,
+                menuProductId: product.body._id
+            });
+        expect(supply.status).toBe(201);
         const order = await request(app)
             .post('/api/orders')
             .set('Authorization', `Bearer ${cashierToken}`)
@@ -199,8 +213,21 @@ describe('low-stock email on order placement', () => {
         const res = await request(app)
             .post('/api/products')
             .set('Authorization', `Bearer ${adminToken}`)
-            .send({ name, price: 100, stock, category: 'Test', lowStockThreshold: threshold });
-        expect([201, 200]).toContain(res.status);
+            .send({ name, price: 100, category: 'Test', lowStockThreshold: threshold });
+        expect(res.status).toBe(201);
+        const supply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: `${name} Supply`,
+                category: 'Test Supplies',
+                price: 1,
+                stock,
+                lowStockThreshold: threshold,
+                unitsPerSale: 1,
+                menuProductId: res.body._id
+            });
+        expect(supply.status).toBe(201);
     }
 
     test('sends once per item per day, then dedupes', async () => {

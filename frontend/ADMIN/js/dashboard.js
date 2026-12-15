@@ -239,20 +239,14 @@ function getNotificationProductStock(product) {
         return ids.includes(String(product._id));
     });
 
-    const directStock = product.stock === undefined || product.stock === null
-        ? null
-        : Math.max(0, Number(product.stock) || 0);
     const linkedStock = supplies.length
         ? Math.min(...supplies.map(item =>
             Math.floor(Math.max(0,
                 Number(item.stock) || 0
             ) / Math.max(0.001, Number(item.unitsPerSale) || 1))
         ))
-        : null;
-
-    if (directStock === null) return linkedStock ?? 999;
-    if (linkedStock === null) return directStock;
-    return Math.min(directStock, linkedStock);
+        : 0;
+    return linkedStock;
 }
 
 function isNotificationProductSoldOut(product, stock = getNotificationProductStock(product)) {
@@ -260,16 +254,14 @@ function isNotificationProductSoldOut(product, stock = getNotificationProductSto
         ? getMenuStockStatus(product, allInventory).status
         : String(product.status || "");
     return String(derivedStatus).toLowerCase() === "out of stock"
-        || (typeof getMenuStockStatus !== "function" && stock <= 0);
+        || stock <= 0;
 }
 
 function getMenuProductNotificationStock(product) {
     if (typeof getMenuStockStatus === "function") {
         return getMenuStockStatus(product, allInventory).saleableServings;
     }
-    return product.stock === undefined || product.stock === null
-        ? String(product.status || "").toLowerCase() === "out of stock" ? 0 : 999
-        : Math.max(0, Number(product.stock) || 0);
+    return getNotificationProductStock(product);
 }
 
 function getLowStockInventoryItems() {
@@ -294,7 +286,7 @@ function getLowStockNotificationProducts() {
         const stock = getMenuProductNotificationStock(product);
         const status = typeof getMenuStockStatus === "function"
             ? getMenuStockStatus(product, allInventory).status
-            : stock <= Number(product.lowStockThreshold ?? 10) ? "Low Stock" : "Fresh / In Stock";
+            : isNotificationProductSoldOut(product, stock) ? "Out of Stock" : "Fresh / In Stock";
         return status !== "Fresh / In Stock";
     }).sort((a, b) =>
         Number(isNotificationProductSoldOut(b, getMenuProductNotificationStock(b)))

@@ -160,13 +160,26 @@ describe('Notification stream', () => {
     });
 });
 
-async function createProduct(name, price, stock, category = 'Test') {
+async function createProduct(name, price, stock, category = 'Test', linkStock = true) {
     const res = await request(app)
         .post('/api/products')
         .set('Authorization', `Bearer ${adminToken}`)
-        .send({ name, price, stock, category });
-    expect([201, 200]).toContain(res.status);
-    return res.body;
+        .send({ name, price, category });
+    expect(res.status).toBe(201);
+    if (!linkStock) return res.body;
+    const supply = await request(app)
+        .post('/api/inventory')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+            productName: `${name} Test Stock`,
+            category: 'Test Supplies',
+            price: 0,
+            stock,
+            menuProductId: res.body._id,
+            unitsPerSale: 1
+        });
+    expect(supply.status).toBe(201);
+    return getProductById(res.body._id);
 }
 
 async function getProduct(name) {
@@ -1967,6 +1980,21 @@ describe('Security hardening', () => {
 // backups stores _id as plain strings; mongoose's findById casts to ObjectId
 // and silently misses them — every _id lookup must match both forms).
 describe('Category management', () => {
+    test('cashier category list includes active menu categories with no products', async () => {
+        const categoryName = 'New Empty POS Category';
+        const created = await request(app)
+            .post('/api/categories')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ name: categoryName });
+        expect(created.status).toBe(201);
+
+        const categories = await request(app)
+            .get('/api/products/categories')
+            .set('Authorization', `Bearer ${cashierToken}`);
+        expect(categories.status).toBe(200);
+        expect(categories.body).toContain(categoryName);
+    });
+
     test('creates a category, rejects duplicates', async () => {
         const created = await request(app)
             .post('/api/categories')
@@ -2029,6 +2057,69 @@ describe('Category management', () => {
             .delete('/api/categories/Cat-Test-B')
             .set('Authorization', `Bearer ${adminToken}`);
         expect(gone.status).toBe(200);
+    });
+});
+
+describe('Menu stock source', () => {
+    test('menu item stock starts unavailable and only linked inventory supplies create servings', async () => {
+        const created = await request(app)
+            .post('/api/products')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ name: 'InventoryOnlyMenuItem', category: 'Test', price: 30 });
+        expect(created.status).toBe(201);
+        expect(created.body.stock).toBe(0);
+        expect(created.body.status).toBe('Out of Stock');
+
+        const orderBeforeLink = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                paymentMethod: 'G-Cash',
+                referenceNo: '12345',
+                items: [{ productId: created.body._id, quantity: 1 }],
+                total: 30
+            });
+        expect(orderBeforeLink.status).toBe(409);
+
+        const linkedSupply = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'InventoryOnlyMenuItem Supply',
+                category: 'Test Supplies',
+                price: 1,
+                stock: 6,
+                maxStock: 20,
+                lowStockThreshold: 2,
+                menuProductId: created.body._id,
+                unitsPerSale: 2
+            });
+        expect(linkedSupply.status).toBe(201);
+
+        const updated = await getProductById(created.body._id);
+        expect(updated.stock).toBe(3);
+        expect(updated.status).toBe('Fresh / In Stock');
+
+        const manualStock = await request(app)
+            .put(`/api/products/${created.body._id}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ stock: 99 });
+        expect(manualStock.status).toBe(400);
+
+        const directRestock = await request(app)
+            .post(`/api/products/${created.body._id}/restock`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ quantity: 99 });
+        expect(directRestock.status).toBe(409);
+        expect((await getProductById(created.body._id)).stock).toBe(3);
+
+        const unlinked = await request(app)
+            .delete(`/api/inventory/${linkedSupply.body._id}`)
+            .set('Authorization', `Bearer ${adminToken}`);
+        expect(unlinked.status).toBe(200);
+        const unavailable = await getProductById(created.body._id);
+        expect(unavailable.stock).toBe(0);
+        expect(unavailable.status).toBe('Out of Stock');
     });
 });
 
@@ -2222,7 +2313,7 @@ describe('Sales targets and daily report', () => {
             .set('Authorization', `Bearer ${adminToken}`);
         expect(baselineResponse.status).toBe(200);
         const baseline = baselineResponse.body[0];
-        const product = await createProduct('ExpenseReportMenuItem', 100, 10, 'Report Test');
+        const product = await createProduct('ExpenseReportMenuItem', 100, 10, 'Report Test', false);
         const supplyResponse = await request(app)
             .post('/api/inventory')
             .set('Authorization', `Bearer ${adminToken}`)

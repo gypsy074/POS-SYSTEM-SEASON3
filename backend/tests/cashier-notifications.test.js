@@ -85,6 +85,37 @@ async function loadMenu(context, products) {
 }
 
 describe('cashier notifications and menu search', () => {
+    test('category tabs include active menu categories without products', () => {
+        const { context } = createCashierContext();
+        const tabs = { innerHTML: '' };
+        context.document.getElementById = id => id === 'categoryTabsContainer' ? tabs : null;
+
+        vm.runInContext(`
+            allProducts = [];
+            allMenuCategories = ['New Empty Category'];
+            renderCategoryTabs();
+        `, context);
+
+        expect(tabs.innerHTML).toContain('data-category="New Empty Category"');
+        expect(tabs.innerHTML).toContain('0 items');
+    });
+
+    test('menu availability uses linked inventory and treats unlinked items as unavailable', () => {
+        const { context } = createCashierContext();
+        const product = { _id: 'inventory-menu-item', stock: 99 };
+
+        expect(context.getComputedProductStock(product)).toBe(0);
+        vm.runInContext(`
+            allInventoryItems = [{
+                _id: 'linked-supply',
+                menuProductId: 'inventory-menu-item',
+                stock: 12,
+                unitsPerSale: 3
+            }];
+        `, context);
+        expect(context.getComputedProductStock(product)).toBe(4);
+    });
+
     test('search finds matching menu items outside the selected category and best sellers', () => {
         const { context } = createCashierContext();
         const grid = {
@@ -163,10 +194,19 @@ describe('cashier notifications and menu search', () => {
 
     test('an out-of-stock alert stays unread until the item is restocked', async () => {
         const { context, panel, panelListeners } = createCashierContext({ withNotificationPanel: true });
-        await loadMenu(context, [{ _id: 'sold-out', name: 'Sold out item' }]);
-        context.productStock = () => context.testStock;
-        context.isCashierNotificationSoldOut = (_, stock) => stock === 0;
-        context.testStock = 0;
+        await loadMenu(context, [{ _id: 'sold-out', name: 'Sold out item', status: 'Out of Stock' }]);
+        vm.runInContext(`
+            allInventoryItems = [{
+                _id: 'sold-out-supply',
+                menuProductId: 'sold-out',
+                stock: 0,
+                unitsPerSale: 1,
+                lowStockThreshold: 5
+            }];
+        `, context);
+        context.productStock = product => context.getComputedProductStock(product);
+        context.isCashierNotificationSoldOut = (product, stock) =>
+            String(product.status || '').toLowerCase() === 'out of stock' || stock <= 0;
         context.markCashierNotificationsRead = jest.fn();
         context.dismissSeenNotifications = jest.fn();
         context.closeCashierNotificationDropdown = jest.fn();
@@ -199,7 +239,10 @@ describe('cashier notifications and menu search', () => {
         expect(context.markCashierNotificationsRead).not.toHaveBeenCalled();
         expect(panel.innerHTML).toContain('is-unread is-active');
 
-        context.testStock = 25;
+        vm.runInContext(`
+            allInventoryItems[0].stock = 25;
+            allProducts[0].status = 'Fresh / In Stock';
+        `, context);
         vm.runInContext('syncCashierNotifications();', context);
 
         expect(panel.innerHTML).toContain('0 unread');
@@ -212,12 +255,20 @@ describe('cashier notifications and menu search', () => {
             _id: 'low-stock',
             name: 'Low stock item',
             category: 'Food',
-            stock: 5,
-            lowStockThreshold: 5
+            status: 'Low Stock'
         }]);
-        context.testStock = 5;
-        context.productStock = () => context.testStock;
-        context.isCashierNotificationSoldOut = (_, stock) => stock <= 0;
+        vm.runInContext(`
+            allInventoryItems = [{
+                _id: 'low-stock-supply',
+                menuProductId: 'low-stock',
+                stock: 5,
+                unitsPerSale: 1,
+                lowStockThreshold: 5
+            }];
+        `, context);
+        context.productStock = product => context.getComputedProductStock(product);
+        context.isCashierNotificationSoldOut = (product, stock) =>
+            String(product.status || '').toLowerCase() === 'out of stock' || stock <= 0;
         context.markCashierNotificationsRead = jest.fn();
         context.dismissSeenNotifications = jest.fn();
         context.closeCashierNotificationDropdown = jest.fn();
@@ -249,7 +300,10 @@ describe('cashier notifications and menu search', () => {
 
         expect(context.markCashierNotificationsRead).not.toHaveBeenCalled();
 
-        context.testStock = 20;
+        vm.runInContext(`
+            allInventoryItems[0].stock = 20;
+            allProducts[0].status = 'Fresh / In Stock';
+        `, context);
         vm.runInContext('syncCashierNotifications();', context);
 
         expect(panel.innerHTML).toContain('0 unread');
@@ -323,10 +377,16 @@ describe('cashier notifications and menu search', () => {
                 _id: 'baked-rice',
                 name: 'Baked Rice (chicken)',
                 category: 'Rice Meals',
-                stock: 125,
+                status: 'Fresh / In Stock',
                 lowStockThreshold: 5
             }];
-            allInventoryItems = [];
+            allInventoryItems = [{
+                _id: 'baked-rice-supply',
+                menuProductId: 'baked-rice',
+                stock: 125,
+                unitsPerSale: 1,
+                lowStockThreshold: 5
+            }];
             cashierNotificationState.replenishmentNotifications = [{
                 id: 'stale-alert',
                 itemId: 'baked-rice',
