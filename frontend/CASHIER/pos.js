@@ -3,6 +3,7 @@
 const API_BASE_URL = getApiBaseUrl();
 let allInventoryItems = [];
 let allProducts = [];
+let allMenuCategories = [];
 let cashierProductSnapshotLoaded = false;
 let bestSellingCounts = {};
 let activeCategory = "Best Selling Item";
@@ -391,6 +392,7 @@ async function guardCashierPage() {
 const OFFLINE_QUEUE_KEY = "posOfflineOrders";
 const OFFLINE_WASTE_KEY = "posOfflineWaste";
 const PRODUCTS_CACHE_KEY = "posProductsCache";
+const MENU_CATEGORIES_CACHE_KEY = "posMenuCategoriesCache";
 let offlineSyncPromise = null;
 let offlineSyncError = "";
 let offlineSyncErrorIsPermanent = false;
@@ -1101,27 +1103,31 @@ async function refreshCashierProducts() {
             if (grid) window.PosLottie.showMenuLoader(grid);
         }
         // Fetch menu and supply data together so stock limits match linked inventory.
-        const [prodRes, invRes] = await Promise.all([
+        const [prodRes, invRes, categoryRes] = await Promise.all([
             apiFetch("/api/products"),
-            apiFetch("/api/inventory")
+            apiFetch("/api/inventory"),
+            apiFetch("/api/products/categories")
         ]);
 
-        if (!prodRes.ok || !invRes.ok) {
+        if (!prodRes.ok || !invRes.ok || !categoryRes.ok) {
             throw new Error("Failed to fetch cashier menu and stock data");
         }
 
         const products = await prodRes.json();
         const inventory = await invRes.json();
-        if (!Array.isArray(products) || !Array.isArray(inventory)) {
-            throw new Error("Cashier menu or inventory response was not a list");
+        const categories = await categoryRes.json();
+        if (!Array.isArray(products) || !Array.isArray(inventory) || !Array.isArray(categories)) {
+            throw new Error("Cashier menu, category, or inventory response was not a list");
         }
         allProducts = products;
         allInventoryItems = inventory;
+        allMenuCategories = categories;
         cashierProductSnapshotLoaded = true;
 
         await refreshBestSellingCounts();
         try {
             localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(allProducts));
+            localStorage.setItem(MENU_CATEGORIES_CACHE_KEY, JSON.stringify(allMenuCategories));
         } catch {
             // Cache is best-effort — ignore storage failures.
         }
@@ -1139,6 +1145,12 @@ async function refreshCashierProducts() {
                 const cached = JSON.parse(localStorage.getItem(PRODUCTS_CACHE_KEY) || "[]");
                 if (Array.isArray(cached) && cached.length) {
                     allProducts = cached;
+                    try {
+                        const cachedCategories = JSON.parse(localStorage.getItem(MENU_CATEGORIES_CACHE_KEY) || "[]");
+                        allMenuCategories = Array.isArray(cachedCategories) ? cachedCategories : [];
+                    } catch {
+                        allMenuCategories = [];
+                    }
                     cashierProductSnapshotLoaded = true;
                     renderCategoryTabs();
                     displayCategoryItems(activeCategory, "");
@@ -1238,7 +1250,7 @@ function getCurrentCashierReplenishmentStatus(notification) {
         const stock = getComputedProductStock(product);
         const threshold = Math.max(0, Number(product.lowStockThreshold ?? notification.threshold ?? 10) || 0);
         const outOfStock = String(product.status || "").toLowerCase() === "out of stock" || stock <= 0;
-        if (!outOfStock && stock > threshold) return null;
+        if (!outOfStock && !productIsLowStock(product)) return null;
         return { stock, threshold, unit: "servings", outOfStock };
     }
 
@@ -1328,10 +1340,9 @@ function syncCashierNotifications() {
     const seenIds = state.initialized ? state.seenIds : restoreSeenProductIds();
     const currentIds = new Set(allProducts.map(product => product._id));
 
-    const lowStockItems = allProducts.filter(product => {
-        const stock = productStock(product);
-        return isCashierNotificationSoldOut(product, stock) || stock <= Number(product.lowStockThreshold ?? 10);
-    }).sort((a, b) => {
+    const lowStockItems = allProducts.filter(product =>
+        isCashierNotificationSoldOut(product) || productIsLowStock(product)
+    ).sort((a, b) => {
         const soldOutDifference = Number(isCashierNotificationSoldOut(b)) - Number(isCashierNotificationSoldOut(a));
         if (soldOutDifference) return soldOutDifference;
         const stockDifference = productStock(a) - productStock(b);
@@ -1815,7 +1826,16 @@ function renderCategoryTabs() {
         return;
     }
 
-    const categories = [...new Set(allProducts.map(product => product.category))].filter(Boolean);
+    const categoriesByKey = new Map();
+    for (const value of [
+        ...allProducts.map(product => product.category),
+        ...allMenuCategories
+    ]) {
+        const category = String(value || "").trim();
+        const key = category.toLocaleLowerCase();
+        if (category && !categoriesByKey.has(key)) categoriesByKey.set(key, category);
+    }
+    const categories = [...categoriesByKey.values()];
     const displayTabs = ["Best Selling Item", ...categories];
 
     tabContainer.innerHTML = displayTabs.length
@@ -1837,24 +1857,22 @@ function reservedCartQty(productId) {
     return cart.reduce((sum, item) => sum + (String(item._id) === String(productId) ? item.quantity : 0), 0);
 }
 
-function getComputedProductStock(product) {
-    if (!product) return 0;
-
-    // Find all inventory supplies linked to this menu product
-    const linkedSupplies = (allInventoryItems || []).filter(inv => {
+function getLinkedMenuSupplies(product) {
+    return (allInventoryItems || []).filter(inv => {
         const ids = Array.isArray(inv.menuProductIds)
             ? inv.menuProductIds.map(String)
             : [];
         if (inv.menuProductId) ids.push(String(inv.menuProductId));
         return ids.includes(String(product._id));
     });
+}
 
-    // If no raw inventory supply is linked, fall back to product's direct stock
-    if (!linkedSupplies.length) {
-        return product.stock === undefined || product.stock === null
-            ? 999
-            : Math.max(0, Number(product.stock));
-    }
+function getComputedProductStock(product) {
+    if (!product) return 0;
+
+    const linkedSupplies = getLinkedMenuSupplies(product);
+
+    if (!linkedSupplies.length) return 0;
 
     // Bottleneck logic: the supply that runs out first dictates available servings
     let maxServings = Infinity;
@@ -1887,7 +1905,14 @@ function productIsSoldOut(product) {
 }
 
 function productIsLowStock(product) {
-    return !productIsSoldOut(product) && productStock(product) <= Number(product.lowStockThreshold ?? 10);
+    if (productIsSoldOut(product)) return false;
+    return getLinkedMenuSupplies(product).some(supply => {
+        const stock = Math.max(0, Number(supply.stock) || 0);
+        const threshold = Math.max(0, Number(
+            supply.lowStockThreshold ?? supply.reorderThreshold ?? supply.minStock
+        ) || 0);
+        return stock > 0 && stock <= threshold;
+    });
 }
 
 function isCashierNotificationSoldOut(product, stock = productStock(product)) {

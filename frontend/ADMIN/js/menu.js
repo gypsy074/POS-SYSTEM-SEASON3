@@ -86,23 +86,7 @@ function getMenuStockStatus(product, inventory = null) {
         return { status, saleableServings };
     }
 
-    const stock = Number(product.stock ?? 0);
-    if (typeof computeMenuStockStatus === "function") {
-        const result = computeMenuStockStatus(
-            stock,
-            0,
-            product.maxStock,
-            1,
-            product.lowStockThreshold ?? 0
-        );
-        return { status: result.status, saleableServings: result.saleableServings };
-    }
-    return {
-        status: stock <= 0 ? "Out of Stock"
-            : stock <= Number(product.lowStockThreshold ?? 10) ? "Low Stock"
-                : "Fresh / In Stock",
-        saleableServings: stock
-    };
+    return { status: "Out of Stock", saleableServings: 0 };
 }
 
 function getMenuAvailability(product) {
@@ -262,18 +246,12 @@ function selectMenuRow(product) {
     const priceInput       = document.getElementById("priceInput");
     const categorySelect   = document.getElementById("categorySelect");
     const statusSelect     = document.getElementById("statusSelect");
-    const minStockInput    = document.getElementById("minStockInput");
-    const maxStockInput    = document.getElementById("maxStockInput");
-    const lowStockInput    = document.getElementById("lowStockInput");
     const prepSelect       = document.getElementById("preparationStationSelect");
 
     if (productNameInput) productNameInput.value = product.name || "";
     if (priceInput)       priceInput.value       = product.price ?? "";
     if (categorySelect)   categorySelect.value   = product.category || "Coffee";
     if (statusSelect)     statusSelect.value     = product.status   || "Available";
-    if (minStockInput)    minStockInput.value    = product.minStock ?? "";
-    if (maxStockInput)    maxStockInput.value    = product.maxStock ?? "";
-    if (lowStockInput)    lowStockInput.value    = product.lowStockThreshold ?? "";
     if (prepSelect)       prepSelect.value       = product.preparationStation || "Kitchen";
 
     renderImagePreview(selectedImageData);
@@ -318,9 +296,6 @@ function clearMenuForm() {
     const priceInput       = document.getElementById("priceInput");
     const categorySelect   = document.getElementById("categorySelect");
     const statusSelect     = document.getElementById("statusSelect");
-    const minStockInput    = document.getElementById("minStockInput");
-    const maxStockInput    = document.getElementById("maxStockInput");
-    const lowStockInput    = document.getElementById("lowStockInput");
     const prepSelect       = document.getElementById("preparationStationSelect");
     const fileInput        = document.getElementById("menuImageInput");
 
@@ -328,9 +303,6 @@ function clearMenuForm() {
     if (priceInput)       priceInput.value       = "";
     if (categorySelect)   categorySelect.value   = "Coffee";
     if (statusSelect)     statusSelect.value     = "Available";
-    if (minStockInput)    minStockInput.value    = "10";
-    if (maxStockInput)    maxStockInput.value    = "50";
-    if (lowStockInput)    lowStockInput.value    = "10";
     if (prepSelect)       prepSelect.value       = "Kitchen";
     if (fileInput)        fileInput.value        = "";
 
@@ -350,18 +322,12 @@ function getMenuPayload() {
     const priceInput     = document.getElementById("priceInput");
     const categorySelect = document.getElementById("categorySelect");
     const statusSelect   = document.getElementById("statusSelect");
-    const minStockInput  = document.getElementById("minStockInput");
-    const maxStockInput  = document.getElementById("maxStockInput");
-    const lowStockInput  = document.getElementById("lowStockInput");
     const prepSelect     = document.getElementById("preparationStationSelect");
 
     const name     = nameInput      ? nameInput.value.trim()  : "";
     const price    = priceInput     ? Number(priceInput.value) : NaN;
     const category = categorySelect ? categorySelect.value     : "";
     const status   = statusSelect   ? statusSelect.value       : "Available";
-    const minStock = minStockInput ? Number(minStockInput.value) : NaN;
-    const maxStock = maxStockInput ? Number(maxStockInput.value) : NaN;
-    const lowStockThreshold = lowStockInput ? Number(lowStockInput.value) : NaN;
     const preparationStation = prepSelect ? prepSelect.value : "Kitchen";
 
     if (!name || !Number.isFinite(price) || price < 0) {
@@ -369,17 +335,11 @@ function getMenuPayload() {
         return null;
     }
 
-    const safeMinStock = Number.isFinite(minStock) ? Math.max(0, minStock) : 10;
-    const safeMaxStock = Number.isFinite(maxStock) ? Math.max(safeMinStock, maxStock) : Math.max(safeMinStock, 50);
-
     const payload = {
         name,
         price,
         category,
         status,
-        minStock: safeMinStock,
-        maxStock: safeMaxStock,
-        lowStockThreshold: Number.isFinite(lowStockThreshold) ? Math.max(0, lowStockThreshold) : 10,
         preparationStation,
         image: selectedImageData ||
             (selectedProductId

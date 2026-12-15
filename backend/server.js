@@ -248,7 +248,7 @@ const productSchema = new mongoose.Schema({
     price: { type: Number, required: true, min: 0 },
     status: { type: String, default: "Available" },
     image: { type: String, default: "" },
-    stock: { type: Number, default: 999, min: 0 },
+    stock: { type: Number, default: 0, min: 0 },
     minStock: { type: Number, default: 10, min: 0 },
     maxStock: { type: Number, default: 50, min: 0 },
     lowStockThreshold: { type: Number, default: 10, min: 0 },
@@ -739,7 +739,12 @@ async function syncProductsFromInventory(productIds) {
         const supplies = await InventoryItem.find({
             $or: [{ menuProductIds: productId }, { menuProductId: productId }]
         });
-        if (!supplies.length) continue;
+        if (!supplies.length) {
+            await Product.findOneAndUpdate(idMatchFilter(productId), {
+                $set: { stock: 0, status: 'Out of Stock' }
+            });
+            continue;
+        }
 
         const supplyStatuses = await Promise.all(supplies.map(async supply => {
             const usableSupply = await usableInventoryQuantity(supply);
@@ -1711,15 +1716,13 @@ async function cleanupLegacyOrderFields() {
     }
 }
 
-// One-time migration: give legacy menu products real stock/threshold values.
-// Products created before the stock feature have no stored stock field —
-// mongoose only shows the schema default on read, so raw $inc would create
-// a stock of -1. Store explicit defaults, then clamp any negatives to 0.
+// One-time migration: initialize missing legacy menu stock before inventory
+// synchronization replaces every product stock value with linked availability.
 async function cleanupLegacyProductStock() {
     try {
         const missing = await Product.updateMany(
             { stock: { $exists: false } },
-            { $set: { stock: 999, lowStockThreshold: 10 } }
+            { $set: { stock: 0, lowStockThreshold: 10 } }
         );
         if (missing.modifiedCount > 0) {
             console.log(`Backfilled stock/threshold for ${missing.modifiedCount} legacy product(s).`);
@@ -2173,28 +2176,14 @@ app.post('/api/orders', authRequired(), async (req, res) => {
         const inventoryStockBeforeOrder = new Map();
         const restoreReservations = async () => {
             for (const reservation of reservations.reverse()) {
-                if (reservation.kind === 'product') {
-                    const restored = await Product.findOneAndUpdate(
-                        idMatchFilter(reservation.id),
-                        { $inc: { stock: reservation.quantity } },
-                        { returnDocument: 'after' }
+                for (const deduction of reservation.batchDeductions || []) {
+                    await InventoryBatch.updateOne(
+                        { _id: deduction.batchId, itemId: String(reservation.id) },
+                        { $inc: { remainingQuantity: deduction.quantity } }
                     );
-                    if (restored && restored.stock > 0) {
-                        await Product.updateOne(
-                            { $and: [idMatchFilter(reservation.id), { stock: { $gt: 0 } }] },
-                            { $set: { status: 'Available' } }
-                        );
-                    }
-                } else {
-                    for (const deduction of reservation.batchDeductions || []) {
-                        await InventoryBatch.updateOne(
-                            { _id: deduction.batchId, itemId: String(reservation.id) },
-                            { $inc: { remainingQuantity: deduction.quantity } }
-                        );
-                    }
-                    const item = await InventoryItem.findById(reservation.id);
-                    if (item) await refreshInventoryStock(item);
                 }
+                const item = await InventoryItem.findById(reservation.id);
+                if (item) await refreshInventoryStock(item);
             }
         };
 
@@ -2217,27 +2206,9 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                     $or: [{ menuProductIds: product._id }, { menuProductId: product._id }]
                 });
                 if (!supplies.length) {
-                    const reserved = await Product.updateOne(
-                        {
-                            $and: [
-                                idMatchFilter(productId),
-                                { stock: { $gte: quantity } },
-                                { status: { $nin: ['Out of Stock', 'Sold Out'] } }
-                            ]
-                        },
-                        { $inc: { stock: -quantity } }
-                    );
-                    if (!reserved.modifiedCount) {
-                        const current = await Product.findOne(idMatchFilter(productId)).select('stock');
-                        shortages.push({
-                            name,
-                            available: Number(current && current.stock) || 0,
-                            requested: quantity
-                        });
-                        break;
-                    }
-                    reservations.push({ kind: 'product', id: product._id, quantity });
-                    continue;
+                    const error = new Error(`"${name}" has no linked inventory supply. Link a supply before selling this menu item.`);
+                    error.statusCode = 409;
+                    throw error;
                 }
 
                 for (const supply of supplies) {
@@ -2513,7 +2484,19 @@ app.get('/api/products', authRequired(), async (req, res) => {
 });
 
 app.get('/api/products/categories', authRequired(), async (req, res) => {
-    try { res.json(await Product.distinct('category')); } catch (err) { res.status(500).json({ error: err.message }); }
+    try {
+        const [productCategories, activeCategories] = await Promise.all([
+            Product.distinct('category'),
+            Category.distinct('name', { scope: 'Menu', status: 'Active' })
+        ]);
+        const categoriesByKey = new Map();
+        for (const value of [...productCategories, ...activeCategories]) {
+            const name = String(value || '').trim().replace(/\s+/g, ' ');
+            const key = name.toLocaleLowerCase();
+            if (name && !categoriesByKey.has(key)) categoriesByKey.set(key, name);
+        }
+        res.json([...categoriesByKey.values()].sort((a, b) => a.localeCompare(b)));
+    } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // ---------------------- CATEGORY MANAGEMENT (CRUD) ----------------------
@@ -2867,21 +2850,22 @@ app.put('/api/reference/discounts/:id', authRequired(['Admin']), async (req, res
 
 app.post('/api/products', authRequired(['Admin', 'Manager']), async (req, res) => {
     try {
-        const { name, category, price, status, image, stock, minStock, maxStock, lowStockThreshold, preparationStation } = req.body || {};
+        const { name, category, price, image, minStock, maxStock, lowStockThreshold, preparationStation } = req.body || {};
         if (!name || !category || !Number.isFinite(Number(price))) {
             return res.status(400).json({ error: 'Product name, category, and a valid price are required.' });
         }
-        const hasStatus = typeof status === "string" && String(status).trim().length > 0;
-        const stockNum = Number.isFinite(Number(stock)) ? Math.max(0, Number(stock)) : 999;
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'stock')) {
+            return res.status(400).json({ error: 'Menu item stock is derived from linked inventory. Add or link an inventory supply.' });
+        }
         const nextMinStock = Number.isFinite(Number(minStock)) ? Math.max(0, Number(minStock)) : 10;
         const nextMaxStock = Number.isFinite(Number(maxStock)) ? Math.max(nextMinStock, Number(maxStock)) : 50;
         const newProduct = new Product({
             name: String(name).trim(),
             category: String(category).trim(),
             price: Number(price),
-            status: hasStatus ? status : (stockNum > 0 ? 'Available' : 'Out of Stock'),
+            status: 'Out of Stock',
             image: image || '',
-            stock: stockNum,
+            stock: 0,
             minStock: nextMinStock,
             maxStock: nextMaxStock,
             lowStockThreshold: Number.isFinite(Number(lowStockThreshold)) ? Math.max(0, Number(lowStockThreshold)) : 10,
@@ -2898,6 +2882,9 @@ app.put('/api/products/:id', authRequired(['Admin', 'Manager']), async (req, res
     try {
         if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid product id' });
         const update = { ...req.body };
+        if (Object.prototype.hasOwnProperty.call(update, 'stock')) {
+            return res.status(400).json({ error: 'Menu item stock is derived from linked inventory. Update the linked inventory supply instead.' });
+        }
         if (update.price !== undefined) {
             if (!Number.isFinite(Number(update.price))) {
                 return res.status(400).json({ error: 'Price must be a valid number.' });
@@ -2971,27 +2958,14 @@ app.delete('/api/products/:id', authRequired(['Admin', 'Manager']), async (req, 
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// Restock a menu product — bumps the stock count, revives a sold-out item,
-// and leaves an audit trail. Used by the admin menu table and the AI
-// insights restock suggestions.
+// Menu availability is derived from linked inventory; only supply restocks
+// can change the number of saleable servings.
 app.post('/api/products/:id/restock', authRequired(['Admin', 'Manager']), async (req, res) => {
     try {
         if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid product id' });
-        const quantity = Number(req.body && req.body.quantity);
-        if (!Number.isFinite(quantity) || quantity <= 0) {
-            return res.status(400).json({ error: 'Restock quantity must be a number above zero.' });
-        }
-        const reason = String((req.body && req.body.reason) || "").trim().slice(0, 100) || "Manual restock";
         const product = await Product.findOne(idMatchFilter(req.params.id));
         if (!product) return res.status(404).json({ error: 'Product not found' });
-        const updated = await Product.findOneAndUpdate(
-            idMatchFilter(req.params.id),
-            { $inc: { stock: quantity }, status: "Available" },
-            { new: true }
-        );
-        writeLog('product.restock', req.user.username, req.params.id,
-            `Restocked "${updated.name}" +${quantity} (${reason}) — now ${updated.stock}`);
-        res.json(updated);
+        res.status(409).json({ error: 'Menu item stock is derived from linked inventory. Restock the linked inventory supply instead.' });
     } catch (err) { res.status(400).json({ error: err.message }); }
 });
 
@@ -3281,8 +3255,16 @@ app.put('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, re
 app.delete('/api/inventory/:id', authRequired(['Admin', 'Manager']), async (req, res) => {
     try {
         if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid inventory id' });
+        const existing = await InventoryItem.findOne(idMatchFilter(req.params.id));
+        const affectedProductIds = [
+            ...(Array.isArray(existing?.menuProductIds) ? existing.menuProductIds : []),
+            existing?.menuProductId
+        ];
         const deleted = await InventoryItem.findOneAndDelete(idMatchFilter(req.params.id));
-        if (deleted) await InventoryBatch.deleteMany({ itemId: deleted._id });
+        if (deleted) {
+            await InventoryBatch.deleteMany({ itemId: deleted._id });
+            await syncProductsFromInventory(affectedProductIds);
+        }
         writeLog('inventory.delete', req.user.username, req.params.id,
             deleted ? `Deleted inventory "${deleted.productName}"` : `Delete attempt on missing inventory ${req.params.id}`);
         res.json({ message: 'Inventory asset profile cleared from active system records' });
@@ -4326,6 +4308,9 @@ function checkRenderStatus() {
 inventoryStartupPromise = mongoose.connection.asPromise()
     .then(migrateLegacyInventoryData)
     .then(async () => {
+        await cleanupLegacyProductStock();
+        const products = await Product.find({}).select('_id').lean();
+        await syncProductsFromInventory(products.map(product => product._id));
         await seedDefaultAdmin();
         cleanupLegacyOrderFields();
         console.log('Startup inventory migration, cleanup + admin seeding check complete.');
