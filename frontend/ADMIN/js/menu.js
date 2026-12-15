@@ -111,6 +111,11 @@ function getMenuAvailability(product) {
         : status === "Low Stock" ? "low-stock"
             : "available";
 }
+
+function normalizeMenuCategoryName(category) {
+    return String(category || "").trim().replace(/\s+/g, " ");
+}
+
 let menuPage = 1;
 
 function setupMenuTableFilters() {
@@ -138,6 +143,10 @@ function setupMenuTableFilters() {
             renderMenuTable(allProducts);
         });
     }
+
+    window.addEventListener("pos:menu-stock-update", () => {
+        if (activePanelId === "menu-view") loadLiveMenuData();
+    });
 }
 
 function setupMenuActionButtons() {
@@ -253,7 +262,6 @@ function selectMenuRow(product) {
     const priceInput       = document.getElementById("priceInput");
     const categorySelect   = document.getElementById("categorySelect");
     const statusSelect     = document.getElementById("statusSelect");
-    const stockInput       = document.getElementById("stockInput");
     const minStockInput    = document.getElementById("minStockInput");
     const maxStockInput    = document.getElementById("maxStockInput");
     const lowStockInput    = document.getElementById("lowStockInput");
@@ -263,7 +271,6 @@ function selectMenuRow(product) {
     if (priceInput)       priceInput.value       = product.price ?? "";
     if (categorySelect)   categorySelect.value   = product.category || "Coffee";
     if (statusSelect)     statusSelect.value     = product.status   || "Available";
-    if (stockInput)       stockInput.value       = product.stock ?? "";
     if (minStockInput)    minStockInput.value    = product.minStock ?? "";
     if (maxStockInput)    maxStockInput.value    = product.maxStock ?? "";
     if (lowStockInput)    lowStockInput.value    = product.lowStockThreshold ?? "";
@@ -311,7 +318,6 @@ function clearMenuForm() {
     const priceInput       = document.getElementById("priceInput");
     const categorySelect   = document.getElementById("categorySelect");
     const statusSelect     = document.getElementById("statusSelect");
-    const stockInput       = document.getElementById("stockInput");
     const minStockInput    = document.getElementById("minStockInput");
     const maxStockInput    = document.getElementById("maxStockInput");
     const lowStockInput    = document.getElementById("lowStockInput");
@@ -322,7 +328,6 @@ function clearMenuForm() {
     if (priceInput)       priceInput.value       = "";
     if (categorySelect)   categorySelect.value   = "Coffee";
     if (statusSelect)     statusSelect.value     = "Available";
-    if (stockInput)       stockInput.value       = "";
     if (minStockInput)    minStockInput.value    = "10";
     if (maxStockInput)    maxStockInput.value    = "50";
     if (lowStockInput)    lowStockInput.value    = "10";
@@ -345,7 +350,6 @@ function getMenuPayload() {
     const priceInput     = document.getElementById("priceInput");
     const categorySelect = document.getElementById("categorySelect");
     const statusSelect   = document.getElementById("statusSelect");
-    const stockInput     = document.getElementById("stockInput");
     const minStockInput  = document.getElementById("minStockInput");
     const maxStockInput  = document.getElementById("maxStockInput");
     const lowStockInput  = document.getElementById("lowStockInput");
@@ -355,7 +359,6 @@ function getMenuPayload() {
     const price    = priceInput     ? Number(priceInput.value) : NaN;
     const category = categorySelect ? categorySelect.value     : "";
     const status   = statusSelect   ? statusSelect.value       : "Available";
-    const stock    = stockInput     ? Number(stockInput.value) : NaN;
     const minStock = minStockInput ? Number(minStockInput.value) : NaN;
     const maxStock = maxStockInput ? Number(maxStockInput.value) : NaN;
     const lowStockThreshold = lowStockInput ? Number(lowStockInput.value) : NaN;
@@ -366,17 +369,14 @@ function getMenuPayload() {
         return null;
     }
 
-    const stockNum = Number.isFinite(stock) ? Math.max(0, stock) : 999;
     const safeMinStock = Number.isFinite(minStock) ? Math.max(0, minStock) : 10;
     const safeMaxStock = Number.isFinite(maxStock) ? Math.max(safeMinStock, maxStock) : Math.max(safeMinStock, 50);
 
-    return {
+    const payload = {
         name,
         price,
         category,
-        // Running out always marks the item sold out (mirrors the server).
-        status: stockNum <= 0 ? "Out of Stock" : status,
-        stock: stockNum,
+        status,
         minStock: safeMinStock,
         maxStock: safeMaxStock,
         lowStockThreshold: Number.isFinite(lowStockThreshold) ? Math.max(0, lowStockThreshold) : 10,
@@ -386,6 +386,7 @@ function getMenuPayload() {
                 ? (allProducts.find(p => p._id === selectedProductId)?.image || "")
                 : "")
     };
+    return payload;
 }
 
 // ── Categories ──────────────────────────────────────────────────────────────
@@ -663,23 +664,26 @@ async function deleteMenuItem() {
 
 async function loadLiveMenuData() {
     try {
-        const response = await apiFetch("/api/products");
-        if (!response.ok) throw new Error("Failed to pull product list");
+        const [productsResponse, inventoryResponse] = await Promise.all([
+            apiFetch("/api/products"),
+            apiFetch("/api/inventory")
+        ]);
+        if (!productsResponse.ok) throw new Error("Failed to pull product list");
+        if (!inventoryResponse.ok) throw new Error("Failed to pull inventory list");
 
-        const products = await response.json();
-        allProducts = products;
-
-        renderMenuTable(products);
-        if (typeof allInventory === "undefined" || !allInventory || !allInventory.length) {
-            apiFetch("/api/inventory").then(r => r.ok ? r.json() : []).then(items => {
-                if (Array.isArray(items)) {
-                    allInventory = items;
-                    renderMenuTable(products);
-                }
-            }).catch(() => {});
+        const [products, inventory] = await Promise.all([
+            productsResponse.json(),
+            inventoryResponse.json()
+        ]);
+        if (!Array.isArray(products) || !Array.isArray(inventory)) {
+            throw new Error("Menu or inventory response was not a list");
         }
+        allProducts = products;
+        allInventory = inventory;
+
+        await loadCategories();
+        renderMenuTable(products);
         renderSalesCharts(latestOrders, products);
-        loadCategories();
 
         if (selectedProductId && !products.some(p => p._id === selectedProductId)) {
             clearMenuForm();
@@ -695,18 +699,33 @@ function renderMenuTable(products) {
 
     const categoryFilter = document.getElementById("menuTableCategoryFilter");
     if (categoryFilter) {
-        const categories = [...new Set(products.map(product => product.category).filter(Boolean))]
+        const referenceCategories = typeof referenceCategoryCache !== "undefined"
+            && Array.isArray(referenceCategoryCache.Menu)
+            ? referenceCategoryCache.Menu
+                .filter(category => category.status === "Active")
+                .map(category => category.name)
+            : [];
+        const categoriesByKey = new Map();
+        [...referenceCategories, ...allProducts.map(product => product.category)]
+            .map(normalizeMenuCategoryName)
+            .filter(Boolean)
+            .forEach(category => {
+                const key = category.toLocaleLowerCase();
+                if (!categoriesByKey.has(key)) categoriesByKey.set(key, category);
+            });
+        const categories = [...categoriesByKey.values()]
             .sort((a, b) => a.localeCompare(b));
-        const currentValue = categoryFilter.value;
+        const currentValue = normalizeMenuCategoryName(categoryFilter.value).toLocaleLowerCase();
         categoryFilter.innerHTML = `<option value="">All Categories</option>${
             categories.map(category => `<option value="${escapeHtml(category)}">${escapeHtml(category)}</option>`).join("")
         }`;
-        categoryFilter.value = categories.includes(currentValue) ? currentValue : "";
+        categoryFilter.value = categoriesByKey.get(currentValue) || "";
         menuTableCategory = categoryFilter.value;
     }
 
     const visibleProducts = products
-        .filter(product => !menuTableCategory || product.category === menuTableCategory)
+        .filter(product => !menuTableCategory
+            || normalizeMenuCategoryName(product.category).toLocaleLowerCase() === menuTableCategory.toLocaleLowerCase())
         .filter(product => !menuTableAvailability || getMenuAvailability(product) === menuTableAvailability)
         .filter(product => !menuTableSearch || [
             product.name, product.category, product.status, product.date

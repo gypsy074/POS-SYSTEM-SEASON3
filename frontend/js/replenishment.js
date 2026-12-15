@@ -85,6 +85,19 @@
                 console.error("Invalid replenishment stream payload:", error);
             }
         });
+        stream.addEventListener("MENU_STOCK_UPDATE", event => {
+            try {
+                const update = JSON.parse(event.data);
+                if (!Array.isArray(update.productIds)) {
+                    throw new Error("Menu stock update did not include product IDs.");
+                }
+                window.dispatchEvent(new CustomEvent("pos:menu-stock-update", {
+                    detail: { productIds: update.productIds.map(String) }
+                }));
+            } catch (error) {
+                console.error("Invalid menu stock update payload:", error);
+            }
+        });
         stream.onerror = () => {
             stream?.close();
             stream = null;

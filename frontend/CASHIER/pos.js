@@ -7,6 +7,7 @@ let cashierProductSnapshotLoaded = false;
 let bestSellingCounts = {};
 let activeCategory = "Best Selling Item";
 let cart = [];
+let cashierStockRefreshTimer = null;
 let selectedMode = "Dine In";
 let selectedPayment = "cash";
 let currentOrderId = generateOrderId();
@@ -1083,6 +1084,15 @@ async function loadCashierMenu() {
     // Keep the menu + stock alerts live while the page is open.
     setInterval(refreshCashierProducts, 20000);
 }
+
+window.addEventListener("pos:menu-stock-update", event => {
+    if (!Array.isArray(event.detail?.productIds) || !event.detail.productIds.length) return;
+    clearTimeout(cashierStockRefreshTimer);
+    cashierStockRefreshTimer = setTimeout(() => {
+        cashierStockRefreshTimer = null;
+        refreshCashierProducts();
+    }, 100);
+});
 
 async function refreshCashierProducts() {
     try {
@@ -2858,6 +2868,9 @@ async function submitOrder() {
         }
 
         console.error("❌ Failed to submit order:", err);
+        if (String(err.message || "").startsWith("Not enough stock to complete this order:")) {
+            await refreshCashierProducts();
+        }
         playSound("error");
         await showPosAlert({
             title: "Order failed",

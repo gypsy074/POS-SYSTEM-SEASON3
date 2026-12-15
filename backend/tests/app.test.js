@@ -598,6 +598,45 @@ describe('Orders & stock', () => {
         expect(Number((await getProductById(other._id)).stock)).toBe(20);
     });
 
+    test('a linked inventory shortage resynchronizes stale menu stock', async () => {
+        const product = await createProduct('TestStaleLinkedMenuStock', 75, 30, 'Frappe');
+        const supplyRes = await request(app)
+            .post('/api/inventory')
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({
+                productName: 'TestStaleLinkedSupply',
+                category: 'Test Supplies',
+                price: 1,
+                stock: 0,
+                menuProductId: product._id,
+                unitsPerSale: 1
+            });
+        expect(supplyRes.status).toBe(201);
+
+        await mongoose.connection.db.collection('products').updateOne(
+            { _id: new mongoose.Types.ObjectId(product._id) },
+            { $set: { stock: 30, status: 'Fresh / In Stock' } }
+        );
+
+        const orderRes = await request(app)
+            .post('/api/orders')
+            .set('Authorization', `Bearer ${cashierToken}`)
+            .send({
+                items: [{
+                    productId: product._id,
+                    name: product.name,
+                    category: product.category,
+                    quantity: 3,
+                    price: product.price
+                }],
+                total: 225
+            });
+
+        expect(orderRes.status).toBe(409);
+        expect(orderRes.body.error).toContain('only 0 left (needed 3)');
+        expect(Number((await getProductById(product._id)).stock)).toBe(0);
+    });
+
     test('legacy queued orders resolve duplicate names by their category', async () => {
         const other = await createProduct('TestLegacyDuplicate', 45, 5, 'Coffee');
         const selected = await createProduct('TestLegacyDuplicate', 45, 3, 'Frappe');

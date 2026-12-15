@@ -764,6 +764,22 @@ async function syncProductsFromInventory(productIds) {
             }
         });
     }
+    broadcastMenuStockUpdate(ids);
+}
+
+function broadcastMenuStockUpdate(productIds) {
+    const ids = [...new Set((productIds || []).filter(Boolean).map(String))];
+    if (!ids.length) return;
+
+    const message = `event: MENU_STOCK_UPDATE\ndata: ${JSON.stringify({ productIds: ids })}\n\n`;
+    for (const client of notificationStreamClients) {
+        try {
+            client.write(message);
+            client.flush?.();
+        } catch (err) {
+            notificationStreamClients.delete(client);
+        }
+    }
 }
 
 function broadcastReplenishmentEvent(notification) {
@@ -2152,6 +2168,7 @@ app.post('/api/orders', authRequired(), async (req, res) => {
         }
         const reservations = [];
         const shortages = [];
+        let linkedInventoryShortage = false;
         const stockBeforeOrder = new Map();
         const inventoryStockBeforeOrder = new Map();
         const restoreReservations = async () => {
@@ -2235,6 +2252,7 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                     await refreshInventoryStock(supply);
                     const available = Math.max(0, Number(supply.stock) || 0);
                     if (available < needed) {
+                        linkedInventoryShortage = true;
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
                             available,
@@ -2253,6 +2271,7 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                         }
                     );
                     if (!reserved.modifiedCount) {
+                        linkedInventoryShortage = true;
                         const current = await InventoryItem.findById(supply._id).select('stock');
                         shortages.push({
                             name: `${name} (needs ${supply.productName})`,
@@ -2263,6 +2282,7 @@ app.post('/api/orders', authRequired(), async (req, res) => {
                     }
                     const consumed = await consumeInventoryBatches(supply, needed);
                     if (!consumed) {
+                        linkedInventoryShortage = true;
                         await InventoryItem.updateOne(
                             { _id: supply._id },
                             { $inc: { stock: needed } }
@@ -2288,6 +2308,12 @@ app.post('/api/orders', authRequired(), async (req, res) => {
             if (shortages.length) {
                 await restoreReservations();
                 reservations.length = 0;
+                const affectedProductIds = [...quantities.keys()];
+                if (linkedInventoryShortage) {
+                    await syncProductsFromInventory(affectedProductIds);
+                } else {
+                    broadcastMenuStockUpdate(affectedProductIds);
+                }
                 const detail = shortages
                     .map(s => `• ${s.name} — only ${s.available} left (needed ${s.requested})`)
                     .join('\n');
